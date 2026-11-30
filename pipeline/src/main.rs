@@ -1,4 +1,5 @@
 mod config;
+mod gnark_vk;
 mod proof;
 mod run_dir;
 mod steps;

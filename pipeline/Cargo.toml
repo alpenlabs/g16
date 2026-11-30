@@ -8,12 +8,14 @@ name = "g16-pipeline"
 path = "src/main.rs"
 
 [dependencies]
-sp1-verifier = { version = "=6.9.0", features = ["ark"] }
+sp1-verifier = "=6.9.0"
 
 ckt-fmtv5-types = { git = "https://github.com/alpenlabs/ckt", tag = "v0.4.0", features = ["v5"] }
 ckt-lvl = { git = "https://github.com/alpenlabs/ckt", tag = "v0.4.0" }
 
-ark-serialize = "0.5.0"
+# Provides the arkworks types, so the verifying key is written with the same
+# arkworks version `g16gen` reads it with.
+g16ckt = { path = "../g16ckt" }
 
 num-bigint = "0.4"
 serde_json = "1"
