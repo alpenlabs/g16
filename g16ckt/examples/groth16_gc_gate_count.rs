@@ -55,9 +55,9 @@ impl<F: ark::PrimeField> ark::ConstraintSynthesizer<F> for DummyCircuit<F> {
                 cs.new_witness_variable(|| self.a.ok_or(ark::SynthesisError::AssignmentMissing))?;
         }
         for _ in 0..self.num_constraints - 1 {
-            cs.enforce_constraint(ark::lc!() + a, ark::lc!() + b, ark::lc!() + c)?;
+            cs.enforce_r1cs_constraint(|| ark::lc!() + a, || ark::lc!() + b, || ark::lc!() + c)?;
         }
-        cs.enforce_constraint(ark::lc!(), ark::lc!(), ark::lc!())?;
+        cs.enforce_r1cs_constraint(|| ark::lc!(), || ark::lc!(), || ark::lc!())?;
         Ok(())
     }
 }

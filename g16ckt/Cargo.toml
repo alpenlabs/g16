@@ -21,14 +21,14 @@ tracing_max_level = ["tracing/max_level_trace", "tracing/release_max_level_info"
 tracing_scopes = []
 
 [dependencies]
-ark-bn254 = "0.5.0"
-ark-crypto-primitives = "0.5.0"
-ark-ec = "0.5.0"
-ark-ff = "0.5.0"
-ark-groth16 = "0.5.0"
-ark-relations = "0.5.1"
-ark-snark = "0.5.1"
-ark-std = "0.5.0"
+ark-bn254 = "0.6.0"
+ark-crypto-primitives = "0.6.0"
+ark-ec = "0.6.0"
+ark-ff = "0.6.0"
+ark-groth16 = "0.6.0"
+ark-relations = "0.6.0"
+ark-snark = "0.6.0"
+ark-std = "0.6.0"
 bitvec = "1.0.1"
 blake3 = "1.6.1"
 circuit_component_macro = { path = "../circuit_component_macro" }
@@ -45,10 +45,10 @@ slab = "0.4.11"
 thiserror = "2.0.12"
 serde_json = "1.0"
 serde = { version = "1.0.225", features = ["derive"] }
-ark-serialize = "0.5.0"
+ark-serialize = "0.6.0"
 
 [dev-dependencies]
-ark-ec = "0.5.0"
-ark-relations = "0.5.0"
+ark-ec = "0.6.0"
+ark-relations = "0.6.0"
 serde_json = "1.0"
 test-log = { version = "0.2.8", default-features = false, features = ["trace"] }

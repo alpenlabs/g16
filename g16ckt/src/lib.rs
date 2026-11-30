@@ -35,8 +35,8 @@ pub mod ark {
     pub use ark_groth16::{Groth16, Proof, ProvingKey, VerifyingKey};
     // R1CS interfaces and lc! macro
     pub use ark_relations::{
+        gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError},
         lc,
-        r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError},
     };
     pub use ark_serialize;
     pub use ark_snark::{CircuitSpecificSetupSNARK, SNARK};

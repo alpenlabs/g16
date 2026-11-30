@@ -71,13 +71,14 @@ impl<P: ark_ec::short_weierstrass::SWCurveConfig> OffCircuitParam
 
 impl OffCircuitParam for ark_bn254::G2Affine {
     fn to_key_bytes(&self) -> Vec<u8> {
+        use ark_ec::AffineRepr;
         use ark_ff::{BigInteger, PrimeField};
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&self.x.c0.into_bigint().to_bytes_le());
         bytes.extend_from_slice(&self.x.c1.into_bigint().to_bytes_le());
         bytes.extend_from_slice(&self.y.c0.into_bigint().to_bytes_le());
         bytes.extend_from_slice(&self.y.c1.into_bigint().to_bytes_le());
-        bytes.push(if self.infinity { 1 } else { 0 });
+        bytes.push(if self.is_zero() { 1 } else { 0 });
         bytes
     }
 }

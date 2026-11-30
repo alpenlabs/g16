@@ -651,8 +651,8 @@ mod tests {
     use ark_ff::{PrimeField, UniformRand};
     use ark_groth16::Groth16;
     use ark_relations::{
+        gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError},
         lc,
-        r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError},
     };
     use ark_serialize::CanonicalDeserialize;
     use ark_snark::{CircuitSpecificSetupSNARK, SNARK};
@@ -721,10 +721,10 @@ mod tests {
             }
 
             for _ in 0..self.num_constraints - 1 {
-                cs.enforce_constraint(lc!() + a, lc!() + b, lc!() + c)?;
+                cs.enforce_r1cs_constraint(|| lc!() + a, || lc!() + b, || lc!() + c)?;
             }
 
-            cs.enforce_constraint(lc!(), lc!(), lc!())?;
+            cs.enforce_r1cs_constraint(|| lc!(), || lc!(), || lc!())?;
             Ok(())
         }
     }
@@ -754,10 +754,10 @@ mod tests {
             }
 
             for _ in 0..self.num_constraints - 1 {
-                cs.enforce_constraint(lc!() + a, lc!() + b, lc!() + c)?;
+                cs.enforce_r1cs_constraint(|| lc!() + a, || lc!() + b, || lc!() + c)?;
             }
 
-            cs.enforce_constraint(lc!(), lc!(), lc!())?;
+            cs.enforce_r1cs_constraint(|| lc!(), || lc!(), || lc!())?;
             Ok(())
         }
     }
