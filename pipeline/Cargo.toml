@@ -8,7 +8,7 @@ name = "g16-pipeline"
 path = "src/main.rs"
 
 [dependencies]
-sp1-verifier = "=6.9.0"
+sp1-verifier = { version = "=6.9.0", default-features = false }
 
 ckt-fmtv5-types = { git = "https://github.com/alpenlabs/ckt", tag = "v0.4.0", features = ["v5"] }
 ckt-lvl = { git = "https://github.com/alpenlabs/ckt", tag = "v0.4.0" }
