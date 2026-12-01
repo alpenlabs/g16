@@ -10,5 +10,4 @@ warning: unused import: `super::FromWires`
 27 |         pub mod into_wire_list { pub use super::FromWires; }
    |                                          ^^^^^^^^^^^^^^^^
    |
-   = note: `#[warn(unused_imports)]` on by default
-
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

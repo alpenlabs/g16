@@ -8,4 +8,3 @@ error: Component functions cannot have more than 16 input parameters (excluding 
 52 | |     a13: WireId, a14: WireId, a15: WireId, a16: WireId,
 53 | |     a17: WireId  // This should cause a compile error
    | |_______________^
-
