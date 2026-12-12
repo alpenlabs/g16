@@ -2,6 +2,8 @@
 //!
 //! Elements of every field are carried in Montgomery form with `R = 2^381`.
 
+#[cfg(test)]
+mod blst_crosscheck;
 pub mod compressed;
 pub mod curve;
 pub mod fp;
