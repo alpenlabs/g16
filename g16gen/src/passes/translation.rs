@@ -6,7 +6,7 @@ use g16ckt::{
 };
 use tracing::info;
 
-use crate::{modes::translate::TranslationMode, verifier::VerifierCircuit};
+use crate::{cache::Credits, modes::translate::TranslationMode, verifier::VerifierCircuit};
 
 const OUTPUT_FILE: &str = "g16.ckt";
 
@@ -14,7 +14,7 @@ const OUTPUT_FILE: &str = "g16.ckt";
 pub async fn run_translation_pass<V: VerifierCircuit>(
     inputs: &V,
     primary_input_count: usize,
-    credits: Vec<u32>,
+    credits: Credits,
     output_wires: Vec<WireId>,
 ) {
     let (allocated_inputs, root_meta) = ComponentMetaBuilder::new_with_input(inputs);

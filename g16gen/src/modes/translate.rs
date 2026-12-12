@@ -14,11 +14,13 @@ use g16ckt::{
     storage::Credits as SourceCredits,
 };
 use indicatif::ProgressBar;
+
+use crate::cache::Credits;
 use kanal::{Sender, bounded_async};
 use monoio::{FusionDriver, RuntimeBuilder, select};
 
 pub struct TranslationMode {
-    creds: Vec<u32>,
+    creds: Credits,
     next_normalized_id: u64,
 
     // Constants
@@ -72,7 +74,7 @@ impl CircuitMode for TranslationMode {
 
 impl TranslationMode {
     pub async fn new(
-        creds: Vec<u32>,
+        creds: Credits,
         path: &str,
         primary_inputs: u64,
         outputs: Vec<WireId>,

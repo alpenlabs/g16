@@ -9,7 +9,7 @@ mod modes;
 mod passes;
 mod verifier;
 
-use cache::{save_cache, try_load_cache};
+use cache::{Credits, save_cache, try_load_cache};
 use passes::{
     credits::run_credits_pass, input_bits::write_input_bits, translation::run_translation_pass,
 };
@@ -110,7 +110,7 @@ async fn generate<V: VerifierCircuit>(inputs: V) {
             info!("Saved credits and output wires to cache");
         }
 
-        (credits, output_wires)
+        (Credits::Owned(credits), output_wires)
     };
 
     // Run translation pass
