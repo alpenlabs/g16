@@ -50,7 +50,7 @@ On failure: nothing is cleaned, `latest` is not updated.
 cargo run -p g16-pipeline --release -- gen-bls12-381 --vk /path/to/vk.bin
 ```
 
-The BLS12-381 circuit has about 30.3 billion wires, more than the 34-bit wire IDs of the v5a format in ckt v0.4.0 can address. This branch builds against a ckt branch with 40-bit v5a wire IDs (v5a version 0x07), so v5a files written by ckt v0.4.0 are not readable here.
+The BLS12-381 circuit has about 30.3 billion wires, more than the 34-bit wire IDs of the v5a format in ckt v0.4.0 can address. This workspace builds against the ckt branch `feat/proof-migrate`, which has 40-bit v5a wire IDs (v5a version 0x07), so v5a files written by ckt v0.4.0 are not readable here. The v5c format is the same.
 
 The circuit's inputs are a 36-byte raw public input followed by a 192-byte compressed proof (`A || B || C`, Zcash encoding as written by arkworks `serialize_compressed`). The circuit decompresses and subgroup-checks the points, and uses `BLAKE3(raw_public_input)` read big-endian with the top 3 bits cleared as the public input. The v5a memo is `BLAKE3` of the compressed verifying key.
 
@@ -63,6 +63,18 @@ cd pipeline-runs/latest && ../../target/release/g16gen write-input-bits ../../sa
 ```
 
 `write-input-bits` writes `inputs.txt`, which `gobbletest e2e v5c.ckt inputs.txt` from [alpenlabs/ckt](https://github.com/alpenlabs/ckt) runs through execution, garbling and evaluation.
+
+### SP1-shaped sample
+
+An SP1 v6 Groth16 proof has five public inputs: `sp1_vkey_hash`, `committed_values_digest`, `exit_code`, `vk_root` and `proof_nonce`. All but the digest are fixed per program, so the BN254 circuit folds them into the constant term of the verifying key and keeps the digest, `BLAKE3` of the 36-byte public values, as its only public input. `sample-sp1-bls12-381` writes a BLS12-381 proof of a small relation with the same five public inputs, and the verifying key with the four fixed inputs folded in the same way:
+
+```sh
+cargo run -p g16-pipeline --release -- sample-sp1-bls12-381 --out sample-sp1
+cargo run -p g16-pipeline --release -- gen-bls12-381 --vk sample-sp1/vk_folded.bin
+cd pipeline-runs/latest && ../../target/release/g16gen write-input-bits ../../sample-sp1/valid.json
+```
+
+The raw public input is a 32-byte operator key followed by a little-endian `u32` game index. Besides `valid.json` the command writes `run_time.json` files the circuit rejects (`wrong_game_idx`, `wrong_operator`, `swapped_a_c`, `flipped_proof_bit`), the unfolded `vk.bin`, and `sample.json` with every value in hex. Each file is checked against arkworks before it is written, and the output is deterministic in `--seed`. The output of the default arguments is checked in at `g16ckt/testdata/bls12_381/sp1_shaped_sample`.
 
 ### Public inputs as scalars
 

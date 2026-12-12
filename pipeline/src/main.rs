@@ -64,6 +64,30 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
+    /// Write a sample BLS12-381 proof with the public inputs of an SP1 v6 counterproof.
+    #[command(name = "sample-sp1-bls12-381")]
+    SampleSp1Bls12_381 {
+        /// Output directory.
+        #[arg(long)]
+        out: PathBuf,
+        /// 32-byte SP1 program vkey hash as hex (big-endian, as `bytes32_raw()` returns it).
+        #[arg(
+            long,
+            default_value = "005ae10e39b1cf1d3bcd4e459711d8590cb075bc5d450cd23a97ec86fa3e550a"
+        )]
+        sp1_vkey_hash: String,
+        /// 32-byte x-only operator public key as hex, the first part of the raw public input.
+        #[arg(
+            long,
+            default_value = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        )]
+        operator_pubkey: String,
+        /// Game index, the last 4 bytes of the raw public input (little-endian).
+        #[arg(long, default_value_t = 2)]
+        game_idx: u32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
 }
 
 #[monoio::main]
@@ -92,6 +116,15 @@ async fn main() {
         }
         Cmd::SampleBls12_381 { out, message, seed } => {
             sample::write_bls12_381_sample(&out, message.as_deref(), seed)
+        }
+        Cmd::SampleSp1Bls12_381 {
+            out,
+            sp1_vkey_hash,
+            operator_pubkey,
+            game_idx,
+            seed,
+        } => {
+            sample::write_sp1_shaped_sample(&out, &sp1_vkey_hash, &operator_pubkey, game_idx, seed)
         }
     };
 
