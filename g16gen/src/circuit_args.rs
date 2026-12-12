@@ -4,7 +4,13 @@ use g16ckt::{
     ark::{CurveGroup, ark_serialize::CanonicalDeserialize},
     gadgets::{
         bigint::BigUint,
-        bls12_381::compressed::{Groth16Bls12RawInput, PROOF_BYTES as BLS12_381_PROOF_BYTES},
+        bls12_381::{
+            compressed::{
+                Groth16Bls12CompressedInput, Groth16Bls12RawInput,
+                PROOF_BYTES as BLS12_381_PROOF_BYTES,
+            },
+            g1::ArkFr,
+        },
         groth16::{Groth16VerifyCompressedRawInput, ProofType},
         hash::blake3::InputMessage,
     },
@@ -31,7 +37,7 @@ pub(crate) enum Curve {
     /// SP1 v6 Groth16 proofs
     #[default]
     Bn254,
-    /// Groth16 proofs with a single public input, `BLAKE3(raw_public_input)`
+    /// Groth16 proofs over BLS12-381, public input form set by `public_input`
     Bls12_381,
 }
 
@@ -204,10 +210,29 @@ impl RunTimeData {
     }
 }
 
+/// How the BLS12-381 circuit receives its public inputs, read from `public_input`.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Bls12PublicInput {
+    /// One public input, `BLAKE3` of a 36-byte raw message
+    #[default]
+    RawMessage,
+    /// The public inputs themselves, as scalars
+    Scalars,
+}
+
+/// A BLS12-381 verifier input in either public input form.
+pub(crate) enum Bls12Input {
+    RawMessage(Groth16Bls12RawInput<INPUT_MESSAGE_LEN>),
+    Scalars(Groth16Bls12CompressedInput),
+}
+
 /// BLS12-381 compile-time parameters.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Bls12CompileTimeData {
-    /// arkworks-compressed `VerifyingKey<Bls12_381>` with exactly one public input
+    #[serde(default)]
+    public_input: Bls12PublicInput,
+    /// arkworks-compressed `VerifyingKey<Bls12_381>`; with `raw_message`, exactly one public input
     groth16_vk_bytes: Vec<u8>,
 }
 
@@ -217,29 +242,51 @@ impl Bls12CompileTimeData {
     }
 
     /// Runtime fields are zero; they do not change the circuit.
-    pub(crate) fn into_compiletime_input(self) -> Groth16Bls12RawInput<INPUT_MESSAGE_LEN> {
+    pub(crate) fn into_compiletime_input(self) -> Bls12Input {
         let vk = ark_groth16::VerifyingKey::deserialize_compressed(&self.groth16_vk_bytes[..])
             .expect("BLS12-381 verifying key");
-        assert_eq!(
-            vk.gamma_abc_g1.len(),
-            2,
-            "expected a verifying key with one public input"
-        );
-        Groth16Bls12RawInput {
-            public: InputMessage {
-                byte_arr: [0; INPUT_MESSAGE_LEN],
-            },
-            proof: [0; BLS12_381_PROOF_BYTES],
-            vk,
+        let proof = [0; BLS12_381_PROOF_BYTES];
+        match self.public_input {
+            Bls12PublicInput::RawMessage => {
+                assert_eq!(
+                    vk.gamma_abc_g1.len(),
+                    2,
+                    "expected a verifying key with one public input"
+                );
+                Bls12Input::RawMessage(Groth16Bls12RawInput {
+                    public: InputMessage {
+                        byte_arr: [0; INPUT_MESSAGE_LEN],
+                    },
+                    proof,
+                    vk,
+                })
+            }
+            Bls12PublicInput::Scalars => {
+                assert!(
+                    !vk.gamma_abc_g1.is_empty(),
+                    "verifying key has no gamma_abc_g1 entries"
+                );
+                Bls12Input::Scalars(Groth16Bls12CompressedInput {
+                    public: vec![Default::default(); vk.gamma_abc_g1.len() - 1],
+                    proof,
+                    vk,
+                })
+            }
         }
     }
 }
 
-/// BLS12-381 runtime data: a 192-byte compressed proof and the raw public input.
+/// BLS12-381 runtime data: a 192-byte compressed proof, and either the raw public input
+/// or the public inputs as 32-byte little-endian scalars.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Bls12RunTimeData {
+    #[serde(default)]
+    public_input: Bls12PublicInput,
     groth16_proof: Vec<u8>,
+    #[serde(default)]
     raw_public_input: Vec<u8>,
+    #[serde(default)]
+    public_inputs: Vec<Vec<u8>>,
 }
 
 impl Bls12RunTimeData {
@@ -248,19 +295,124 @@ impl Bls12RunTimeData {
     }
 
     /// The verifying key is a placeholder; it does not change the input bits.
-    pub(crate) fn into_runtime_input(self) -> Groth16Bls12RawInput<INPUT_MESSAGE_LEN> {
-        Groth16Bls12RawInput {
-            public: InputMessage {
-                byte_arr: self
-                    .raw_public_input
-                    .try_into()
-                    .expect("36-byte raw public input"),
-            },
-            proof: self
-                .groth16_proof
-                .try_into()
-                .expect("192-byte compressed proof"),
-            vk: ark_groth16::VerifyingKey::default(),
+    pub(crate) fn into_runtime_input(self) -> Bls12Input {
+        let proof = self
+            .groth16_proof
+            .try_into()
+            .expect("192-byte compressed proof");
+        let vk = ark_groth16::VerifyingKey::default();
+        match self.public_input {
+            Bls12PublicInput::RawMessage => assert!(
+                self.public_inputs.is_empty(),
+                "public_inputs is only read with \"public_input\": \"scalars\""
+            ),
+            Bls12PublicInput::Scalars => assert!(
+                self.raw_public_input.is_empty(),
+                "raw_public_input is not read with \"public_input\": \"scalars\""
+            ),
         }
+        match self.public_input {
+            Bls12PublicInput::RawMessage => Bls12Input::RawMessage(Groth16Bls12RawInput {
+                public: InputMessage {
+                    byte_arr: self
+                        .raw_public_input
+                        .try_into()
+                        .expect("36-byte raw public input"),
+                },
+                proof,
+                vk,
+            }),
+            Bls12PublicInput::Scalars => Bls12Input::Scalars(Groth16Bls12CompressedInput {
+                public: self
+                    .public_inputs
+                    .iter()
+                    .map(|b| {
+                        assert_eq!(b.len(), 32, "public input must be 32 bytes");
+                        ArkFr::deserialize_compressed(&b[..]).expect("canonical BLS12-381 scalar")
+                    })
+                    .collect(),
+                proof,
+                vk,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The BLS12-381 scalar field modulus, little-endian.
+    fn modulus_le() -> Vec<u8> {
+        let mut be = (0..64)
+            .step_by(2)
+            .map(|i| {
+                u8::from_str_radix(
+                    &"73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001"[i..i + 2],
+                    16,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<u8>>();
+        be.reverse();
+        be
+    }
+
+    fn runtime(json: serde_json::Value) -> Bls12Input {
+        serde_json::from_value::<Bls12RunTimeData>(json)
+            .unwrap()
+            .into_runtime_input()
+    }
+
+    #[test]
+    fn test_bls12_runtime_public_input_forms() {
+        let proof: Vec<u8> = (0..BLS12_381_PROOF_BYTES as u8).collect();
+
+        let Bls12Input::RawMessage(raw) = runtime(serde_json::json!({
+            "curve": "bls12_381",
+            "groth16_proof": proof,
+            "raw_public_input": vec![7u8; INPUT_MESSAGE_LEN],
+        })) else {
+            panic!("raw_message is the default");
+        };
+        assert_eq!(raw.public.byte_arr, [7u8; INPUT_MESSAGE_LEN]);
+        assert_eq!(raw.proof.to_vec(), proof);
+
+        let (mut one, mut two) = ([0u8; 32], [0u8; 32]);
+        one[0] = 1;
+        two[0] = 2;
+        let Bls12Input::Scalars(scalars) = runtime(serde_json::json!({
+            "curve": "bls12_381",
+            "public_input": "scalars",
+            "groth16_proof": proof,
+            "public_inputs": [one, two],
+        })) else {
+            panic!("expected scalars");
+        };
+        assert_eq!(scalars.public, vec![ArkFr::from(1u64), ArkFr::from(2u64)]);
+        assert_eq!(scalars.proof.to_vec(), proof);
+    }
+
+    #[test]
+    #[should_panic(expected = "raw_public_input is not read")]
+    fn test_bls12_runtime_rejects_mixed_forms() {
+        runtime(serde_json::json!({
+            "curve": "bls12_381",
+            "public_input": "scalars",
+            "groth16_proof": vec![0u8; BLS12_381_PROOF_BYTES],
+            "raw_public_input": vec![0u8; INPUT_MESSAGE_LEN],
+            "public_inputs": [],
+        }));
+    }
+
+    #[test]
+    #[should_panic(expected = "canonical BLS12-381 scalar")]
+    fn test_bls12_runtime_rejects_non_canonical_scalar() {
+        runtime(serde_json::json!({
+            "curve": "bls12_381",
+            "public_input": "scalars",
+            "groth16_proof": vec![0u8; BLS12_381_PROOF_BYTES],
+            "public_inputs": [modulus_le()],
+        }));
     }
 }

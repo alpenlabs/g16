@@ -15,7 +15,9 @@ use passes::{
 };
 
 use crate::{
-    circuit_args::{Bls12CompileTimeData, Bls12RunTimeData, CompileTimeData, Curve, RunTimeData},
+    circuit_args::{
+        Bls12CompileTimeData, Bls12Input, Bls12RunTimeData, CompileTimeData, Curve, RunTimeData,
+    },
     verifier::VerifierCircuit,
 };
 
@@ -86,7 +88,10 @@ async fn run_generate(conf: PathBuf) {
         }
         Curve::Bls12_381 => {
             let parsed = Bls12CompileTimeData::parse(conf).expect("expect data is parsed");
-            generate(parsed.into_compiletime_input()).await
+            match parsed.into_compiletime_input() {
+                Bls12Input::RawMessage(input) => generate(input).await,
+                Bls12Input::Scalars(input) => generate(input).await,
+            }
         }
     }
 }
@@ -128,7 +133,10 @@ async fn run_write_input_bits(conf: PathBuf) {
         }
         Curve::Bls12_381 => {
             let parsed = Bls12RunTimeData::parse(conf).expect("expect data is parsed");
-            write_bits(parsed.into_runtime_input())
+            match parsed.into_runtime_input() {
+                Bls12Input::RawMessage(input) => write_bits(input),
+                Bls12Input::Scalars(input) => write_bits(input),
+            }
         }
     };
     if let Err(e) = result {

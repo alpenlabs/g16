@@ -298,3 +298,75 @@ fn test_compressed_aptos_vector_accepts() {
     );
     assert!(out.output_value);
 }
+
+/// Records the value fed to each wire, to compare `input_bits` with `EncodeInput`.
+#[derive(Debug, Default)]
+struct FedWires(std::collections::HashMap<WireId, bool>);
+
+impl crate::circuit::CircuitMode for FedWires {
+    type WireValue = bool;
+    type CiphertextAcc = ();
+
+    fn false_value(&self) -> bool {
+        false
+    }
+
+    fn true_value(&self) -> bool {
+        true
+    }
+
+    fn evaluate_gate(&mut self, _gate: &crate::Gate) {
+        unreachable!()
+    }
+
+    fn allocate_wire(&mut self, _credits: crate::storage::Credits) -> WireId {
+        unreachable!()
+    }
+
+    fn lookup_wire(&mut self, wire: WireId) -> Option<bool> {
+        self.0.get(&wire).copied()
+    }
+
+    fn feed_wire(&mut self, wire: WireId, value: bool) {
+        assert!(self.0.insert(wire, value).is_none(), "{wire:?} fed twice");
+    }
+
+    fn add_credits(
+        &mut self,
+        _wires: &[WireId],
+        _credits: std::num::NonZero<crate::storage::Credits>,
+    ) {
+    }
+}
+
+/// `input_bits` is what `encode` feeds, in wire allocation order.
+fn assert_input_bits_match_encoding<I>(input: &I, input_bits: Vec<bool>)
+where
+    I: crate::circuit::CircuitInput + crate::circuit::EncodeInput<FedWires>,
+{
+    let mut next = 2;
+    let repr = input.allocate(|| {
+        next += 1;
+        WireId(next)
+    });
+    let mut fed = FedWires::default();
+    input.encode(&repr, &mut fed);
+    let ids = I::collect_wire_ids(&repr);
+    assert_eq!(fed.0.len(), ids.len());
+    let encoded: Vec<bool> = ids.iter().map(|w| fed.0[w]).collect();
+    assert_eq!(input_bits, encoded);
+}
+
+#[test]
+fn test_input_bits_follow_allocation_order() {
+    let raw = raw_input(95);
+    assert_input_bits_match_encoding(&raw, raw.input_bits());
+
+    let mut rng = ChaCha20Rng::seed_from_u64(96);
+    let scalars = Groth16Bls12CompressedInput {
+        public: (0..3).map(|_| ArkFr::rand(&mut rng)).collect(),
+        proof: raw.proof,
+        vk: raw.vk.clone(),
+    };
+    assert_input_bits_match_encoding(&scalars, scalars.input_bits());
+}

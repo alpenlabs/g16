@@ -5,7 +5,8 @@ use g16ckt::{
     circuit::{CircuitInput, EncodeInput},
     gadgets::{
         bls12_381::compressed::{
-            Groth16Bls12RawInput, bytes_to_bits,
+            Groth16Bls12CompressedInput, Groth16Bls12RawInput, bytes_to_bits,
+            groth16_verify_compressed,
             groth16_verify_compressed_over_raw_public_input as bls12_381_verify,
         },
         groth16::{
@@ -56,5 +57,19 @@ impl<const N: usize> VerifierCircuit for Groth16Bls12RawInput<N> {
 
     fn input_bits(&self) -> Vec<bool> {
         Groth16Bls12RawInput::input_bits(self)
+    }
+}
+
+impl VerifierCircuit for Groth16Bls12CompressedInput {
+    fn verify<C: CircuitContext>(circuit: &mut C, wires: &Self::WireRepr) -> WireId {
+        groth16_verify_compressed(circuit, wires)
+    }
+
+    fn memo(&self) -> [u8; 32] {
+        Groth16Bls12CompressedInput::memo(self)
+    }
+
+    fn input_bits(&self) -> Vec<bool> {
+        Groth16Bls12CompressedInput::input_bits(self)
     }
 }

@@ -198,6 +198,32 @@ pub struct Groth16Bls12CompressedInputWires {
     pub vk: VerifyingKey<Bls12_381>,
 }
 
+impl Groth16Bls12CompressedInput {
+    /// `BLAKE3("scalars" || compressed verifying key)`, distinct from the raw-message
+    /// form's [`Groth16Bls12RawInput::vk_digest`] of the same key.
+    pub fn memo(&self) -> [u8; 32] {
+        let mut bytes = b"scalars".to_vec();
+        self.vk
+            .serialize_compressed(&mut bytes)
+            .expect("serialize verifying key");
+        *blake3::hash(&bytes).as_bytes()
+    }
+
+    /// Input bits in allocation order: each scalar little-endian in `FR_BITS` bits, then proof.
+    pub fn input_bits(&self) -> Vec<bool> {
+        let mut bits: Vec<bool> = self
+            .public
+            .iter()
+            .flat_map(|s| {
+                let value: BigUint = s.into_bigint().into();
+                bits_from_biguint_with_len(&value, FR_BITS).unwrap()
+            })
+            .collect();
+        bits.extend(bytes_to_bits(&self.proof));
+        bits
+    }
+}
+
 impl CircuitInput for Groth16Bls12CompressedInput {
     type WireRepr = Groth16Bls12CompressedInputWires;
 

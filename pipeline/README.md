@@ -64,6 +64,16 @@ cd pipeline-runs/latest && ../../target/release/g16gen write-input-bits ../../sa
 
 `write-input-bits` writes `inputs.txt`, which `gobbletest e2e v5c.ckt inputs.txt` from [alpenlabs/ckt](https://github.com/alpenlabs/ckt) runs through execution, garbling and evaluation.
 
+### Public inputs as scalars
+
+`--public-input scalars` builds the circuit over the verifying key's public inputs themselves, for any number of them, instead of `BLAKE3` of a raw message. The circuit's inputs are then each public input as 255 little-endian bits followed by the compressed proof, and the circuit rejects a public input that is not below the scalar field modulus. Its `run_time.json` carries the public inputs as 32-byte little-endian scalars:
+
+```json
+{ "curve": "bls12_381", "public_input": "scalars", "groth16_proof": [...], "public_inputs": [[...]] }
+```
+
+This form can take the Groth16 test vectors published by other implementations, listed in `g16ckt/testdata/bls12_381/external_groth16_vectors.json` (public inputs there are big-endian, as their sources publish them). The g16ckt tests run every one of them through the verifier gadget in execute mode; building a circuit for one of them and running it through `gobbletest e2e` exercises g16gen, `prealloc` and garbling as well.
+
 ## Requirements on the SP1 program
 
 These are properties of the verifier circuit (baked in by `g16gen`), not of the pipeline. The pipeline does not check them; the constraints surface downstream when proofs are run against the resulting circuit.

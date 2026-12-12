@@ -31,7 +31,10 @@ g16gen/
 
 ## Curves
 
-Both config files take an optional `curve` field: `bn254` (default, the SP1 v6 verifier) or `bls12_381`. A BLS12-381 compile-time config holds only `groth16_vk_bytes`, an arkworks-compressed verifying key with one public input; its run-time config holds a 192-byte compressed `groth16_proof` and the 36-byte `raw_public_input`. See `example_config/bls12_381_*.json`.
+Both config files take an optional `curve` field: `bn254` (default, the SP1 v6 verifier) or `bls12_381`. A BLS12-381 compile-time config holds `groth16_vk_bytes`, an arkworks-compressed verifying key, and an optional `public_input` field that picks how the circuit receives the public inputs:
+
+- `raw_message` (default): the key has one public input, `BLAKE3` of a 36-byte message. The run-time config holds a 192-byte compressed `groth16_proof` and the 36-byte `raw_public_input`. See `example_config/bls12_381_*.json`.
+- `scalars`: the key may have any number of public inputs, each fed as a 255-bit scalar. The run-time config holds `groth16_proof` and `public_inputs`, one 32-byte little-endian scalar per input, and also sets `"public_input": "scalars"`. The v5a memo is `BLAKE3("scalars" || verifying key)`, so it differs from the `raw_message` circuit of the same key.
 
 ## Commands
 

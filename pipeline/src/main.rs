@@ -40,10 +40,13 @@ enum Cmd {
     /// Generate a v5c BLS12-381 Groth16 verifier circuit from a verifying key.
     #[command(name = "gen-bls12-381")]
     GenBls12_381 {
-        /// arkworks-compressed `VerifyingKey<Bls12_381>` with exactly one public input,
-        /// `BLAKE3(raw_public_input)`.
+        /// arkworks-compressed `VerifyingKey<Bls12_381>`. With `--public-input raw-message`
+        /// it has exactly one public input, `BLAKE3(raw_public_input)`.
         #[arg(long)]
         vk: PathBuf,
+        /// How the circuit receives the public inputs.
+        #[arg(long, value_enum, default_value_t = config::Bls12PublicInput::RawMessage)]
+        public_input: config::Bls12PublicInput,
         #[arg(long, env = "G16_PIPELINE_RUNS", default_value = "pipeline-runs")]
         runs_dir: PathBuf,
         #[arg(long)]
@@ -76,9 +79,17 @@ async fn main() {
         } => run_gen(Target::Sp1(vkey), runs_dir, keep_intermediate).await,
         Cmd::GenBls12_381 {
             vk,
+            public_input,
             runs_dir,
             keep_intermediate,
-        } => run_gen(Target::Bls12_381(vk), runs_dir, keep_intermediate).await,
+        } => {
+            run_gen(
+                Target::Bls12_381(vk, public_input),
+                runs_dir,
+                keep_intermediate,
+            )
+            .await
+        }
         Cmd::SampleBls12_381 { out, message, seed } => {
             sample::write_bls12_381_sample(&out, message.as_deref(), seed)
         }
@@ -95,13 +106,13 @@ enum Target {
     /// SP1 v6 Groth16 over BN254, from a 32-byte program vkey hash
     Sp1(PathBuf),
     /// Groth16 over BLS12-381, from an arkworks-compressed verifying key
-    Bls12_381(PathBuf),
+    Bls12_381(PathBuf, config::Bls12PublicInput),
 }
 
 impl Target {
     fn path(&self) -> &Path {
         match self {
-            Target::Sp1(p) | Target::Bls12_381(p) => p,
+            Target::Sp1(p) | Target::Bls12_381(p, _) => p,
         }
     }
 
@@ -111,9 +122,9 @@ impl Target {
                 let compile = proof::load_from_vkey_file(path)?;
                 config::write_compile_time_json(out, &compile)
             }
-            Target::Bls12_381(path) => {
+            Target::Bls12_381(path, public_input) => {
                 let vk = fs::read(path).with_context(|| format!("failed to read {:?}", path))?;
-                config::write_bls12_381_compile_time_json(out, &vk)
+                config::write_bls12_381_compile_time_json(out, &vk, *public_input)
             }
         }
     }
