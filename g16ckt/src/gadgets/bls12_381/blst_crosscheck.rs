@@ -152,11 +152,17 @@ mod native {
 
 /// Groth16 over BLS12-381 with every group operation done by `blst`.
 ///
-/// `vk` is the arkworks compressed verifying key layout with one public input:
-/// `alpha (48) || beta (96) || gamma (96) || delta (96) || len u64 LE || abc_0 (48) || abc_1 (48)`.
-fn blst_groth16_verify(vk: &[u8], proof: &[u8; PROOF_BYTES], public_le: &[u8; 32]) -> bool {
-    assert_eq!(vk.len(), 48 + 3 * 96 + 8 + 2 * 48);
-    assert_eq!(&vk[336..344], &2u64.to_le_bytes());
+/// `vk` is the arkworks compressed verifying key layout:
+/// `alpha (48) || beta (96) || gamma (96) || delta (96) || len u64 LE || abc_i (48 each)`,
+/// and `public_le` holds one little-endian scalar per `abc_i` after the first.
+pub(super) fn blst_groth16_verify(
+    vk: &[u8],
+    proof: &[u8; PROOF_BYTES],
+    public_le: &[[u8; 32]],
+) -> bool {
+    let abc_len = u64::from_le_bytes(vk[336..344].try_into().unwrap()) as usize;
+    assert_eq!(abc_len, public_le.len() + 1);
+    assert_eq!(vk.len(), 344 + abc_len * 48);
     let g1 = |b: &[u8]| native::uncompress_g1(b).expect("vk G1 point");
     let g2 = |b: &[u8]| native::uncompress_g2(b).expect("vk G2 point");
     let (alpha, beta, gamma, delta) = (
@@ -165,7 +171,10 @@ fn blst_groth16_verify(vk: &[u8], proof: &[u8; PROOF_BYTES], public_le: &[u8; 32
         g2(&vk[144..240]),
         g2(&vk[240..336]),
     );
-    let vk_x = native::g1_add_mul(&g1(&vk[344..392]), &g1(&vk[392..440]), public_le);
+    let abc = |i: usize| g1(&vk[344 + 48 * i..392 + 48 * i]);
+    let vk_x = public_le.iter().enumerate().fold(abc(0), |acc, (i, s)| {
+        native::g1_add_mul(&acc, &abc(i + 1), s)
+    });
 
     let (Some(a), Some(b), Some(c)) = (
         native::uncompress_g1(&proof[..G1_BYTES]),
@@ -392,11 +401,11 @@ fn aptos_vk_and_proof() -> (Vec<u8>, [u8; PROOF_BYTES], [u8; 32]) {
 #[test]
 fn test_aptos_vector_verifies_under_blst() {
     let (vk, proof, public) = aptos_vk_and_proof();
-    assert!(blst_groth16_verify(&vk, &proof, &public));
+    assert!(blst_groth16_verify(&vk, &proof, &[public]));
 
     let mut changed = public;
     changed[0] ^= 1;
-    assert!(!blst_groth16_verify(&vk, &proof, &changed));
+    assert!(!blst_groth16_verify(&vk, &proof, &[changed]));
 }
 
 #[test]
@@ -439,14 +448,14 @@ fn test_pipeline_sample_verifies_under_blst() {
     let vk = sample.compressed_vk();
     let proof = sample.compressed_proof();
     let public = raw_public_input_le(PIPELINE_MESSAGE);
-    assert!(blst_groth16_verify(&vk, &proof, &public));
+    assert!(blst_groth16_verify(&vk, &proof, &[public]));
 
     let mut other = *PIPELINE_MESSAGE;
     other[0] ^= 1;
     assert!(!blst_groth16_verify(
         &vk,
         &proof,
-        &raw_public_input_le(&other)
+        &[raw_public_input_le(&other)]
     ));
 
     // the scalar the circuit hashes to is the one blst verified against

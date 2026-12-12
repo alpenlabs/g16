@@ -6,6 +6,8 @@
 mod blst_crosscheck;
 pub mod compressed;
 pub mod curve;
+#[cfg(test)]
+mod external_vectors;
 pub mod fp;
 pub mod fp12;
 pub mod fp2;
