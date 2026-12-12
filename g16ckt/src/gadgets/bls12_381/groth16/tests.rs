@@ -173,3 +173,11 @@ fn test_generated_proof_wrong_b_rejects() {
     input.proof.b = (input.proof.b + input.vk.beta_g2).into_affine();
     assert!(!run(input));
 }
+
+#[test]
+#[should_panic(expected = "gamma and delta must not be the identity")]
+fn test_identity_delta_is_refused() {
+    let mut input = toy_input(74);
+    input.vk.delta_g2 = G2Affine::identity();
+    run(input);
+}

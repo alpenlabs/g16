@@ -157,6 +157,10 @@ pub fn groth16_verify_points<C: CircuitContext>(
         public.len() + 1,
         "verifying key does not match the number of public inputs"
     );
+    assert!(
+        !vk.gamma_g2.is_zero() && !vk.delta_g2.is_zero(),
+        "verifying key gamma and delta must not be the identity"
+    );
 
     let scalars_ok: Vec<WireId> = public
         .iter()
