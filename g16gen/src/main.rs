@@ -91,6 +91,7 @@ async fn run_generate(conf: PathBuf) {
             match parsed.into_compiletime_input() {
                 Bls12Input::RawMessage(input) => generate(input).await,
                 Bls12Input::Scalars(input) => generate(input).await,
+                Bls12Input::MessageBitStub(input) => generate(input).await,
             }
         }
     }
@@ -136,6 +137,7 @@ async fn run_write_input_bits(conf: PathBuf) {
             match parsed.into_runtime_input() {
                 Bls12Input::RawMessage(input) => write_bits(input),
                 Bls12Input::Scalars(input) => write_bits(input),
+                Bls12Input::MessageBitStub(input) => write_bits(input),
             }
         }
     };

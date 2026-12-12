@@ -23,7 +23,7 @@ use super::{
     groth16::groth16_verify_points,
 };
 use crate::{
-    CircuitContext, WireId,
+    CircuitContext, Gate, GateType, WireId,
     circuit::{CircuitInput, CircuitMode, EncodeInput, FALSE_WIRE, WiresObject},
     gadgets::{
         bigint::{BigIntWires, BigUint, bits_from_biguint_with_len},
@@ -376,6 +376,30 @@ pub fn groth16_verify_compressed_over_raw_public_input<const N: usize, C: Circui
     let (a, b, c, decoded) = input.proof.decompress(circuit);
     let verified = groth16_verify_points(circuit, &[scalar], &a, &b, &c, &input.vk);
     and_all(circuit, [decoded, verified])
+}
+
+/// A stand-in for [`groth16_verify_compressed_over_raw_public_input`] with the same input
+/// wires and a trivial function: the output is the least significant bit of byte
+/// `selector_byte` of the message.
+///
+/// Every input wire feeds a gate, so consumers that garble the circuit handle all of them.
+pub fn message_bit_stub<const N: usize, C: CircuitContext>(
+    circuit: &mut C,
+    input: &Groth16Bls12RawInputWires<N>,
+    selector_byte: usize,
+) -> WireId {
+    let message = input.public.to_wires_vec();
+    let selector = message[selector_byte * 8];
+    let all = and_all(
+        circuit,
+        message.into_iter().chain(input.proof.0.iter().copied()),
+    );
+    // all ^ all is always 0, so the OR below passes the selector through
+    let zero = circuit.issue_wire();
+    circuit.add_gate(Gate::new(GateType::Xor, all, all, zero));
+    let out = circuit.issue_wire();
+    circuit.add_gate(Gate::new(GateType::Or, zero, selector, out));
+    out
 }
 
 #[cfg(test)]

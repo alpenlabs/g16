@@ -21,7 +21,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 /// Raw input is concatenation of multiple serialized fields (say deposit index and operator pub key)
 /// How the values are serialized and ordered depends upon the host program
 /// For SP1, `SP1ProofWithPublicValues::public_values` holds this value from which we can obtain it
-const INPUT_MESSAGE_LEN: usize = 36;
+pub(crate) const INPUT_MESSAGE_LEN: usize = 36;
 /// Size of Compressed Groth16 Proof
 /// SP1 represents groth16 proof in gnark format (128 bytes total) with an extra 4 bytes of groth16 vkey hash prepended.
 /// We do not require the 4 bytes of prepended vkey hash and as such do not consider it.
@@ -221,11 +221,27 @@ pub(crate) enum Bls12PublicInput {
     Scalars,
 }
 
-/// A BLS12-381 verifier input in either public input form.
+/// A BLS12-381 verifier input in either public input form, or the input of the stub circuit.
 pub(crate) enum Bls12Input {
     RawMessage(Groth16Bls12RawInput<INPUT_MESSAGE_LEN>),
     Scalars(Groth16Bls12CompressedInput),
+    MessageBitStub(MessageBitStub),
 }
+
+/// Circuits with the verifier's input wires and a trivial function, read from `stub`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Bls12Stub {
+    /// Outputs the least significant bit of message byte [`STUB_SELECTOR_BYTE`]
+    MessageBit,
+}
+
+/// Message byte whose least significant bit the stub circuit outputs: the first byte after
+/// a 32-byte key, which is the low byte of a little-endian index stored after it.
+pub(crate) const STUB_SELECTOR_BYTE: usize = 32;
+
+/// The raw-message verifier input, built into the stub circuit instead of the verifier.
+pub(crate) struct MessageBitStub(pub(crate) Groth16Bls12RawInput<INPUT_MESSAGE_LEN>);
 
 /// BLS12-381 compile-time parameters.
 #[derive(Debug, Deserialize)]
@@ -233,7 +249,11 @@ pub(crate) struct Bls12CompileTimeData {
     #[serde(default)]
     public_input: Bls12PublicInput,
     /// arkworks-compressed `VerifyingKey<Bls12_381>`; with `raw_message`, exactly one public input
+    #[serde(default)]
     groth16_vk_bytes: Vec<u8>,
+    /// Build a stub circuit over the `raw_message` input wires; no verifying key is read
+    #[serde(default)]
+    stub: Option<Bls12Stub>,
 }
 
 impl Bls12CompileTimeData {
@@ -243,9 +263,22 @@ impl Bls12CompileTimeData {
 
     /// Runtime fields are zero; they do not change the circuit.
     pub(crate) fn into_compiletime_input(self) -> Bls12Input {
+        let proof = [0; BLS12_381_PROOF_BYTES];
+        if let Some(Bls12Stub::MessageBit) = self.stub {
+            assert!(
+                matches!(self.public_input, Bls12PublicInput::RawMessage),
+                "the stub circuit takes the raw_message inputs"
+            );
+            return Bls12Input::MessageBitStub(MessageBitStub(Groth16Bls12RawInput {
+                public: InputMessage {
+                    byte_arr: [0; INPUT_MESSAGE_LEN],
+                },
+                proof,
+                vk: ark_groth16::VerifyingKey::default(),
+            }));
+        }
         let vk = ark_groth16::VerifyingKey::deserialize_compressed(&self.groth16_vk_bytes[..])
             .expect("BLS12-381 verifying key");
-        let proof = [0; BLS12_381_PROOF_BYTES];
         match self.public_input {
             Bls12PublicInput::RawMessage => {
                 assert_eq!(
@@ -391,6 +424,43 @@ mod tests {
         };
         assert_eq!(scalars.public, vec![ArkFr::from(1u64), ArkFr::from(2u64)]);
         assert_eq!(scalars.proof.to_vec(), proof);
+    }
+
+    #[test]
+    fn test_bls12_example_configs_parse() {
+        let config = |name: &str| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("example_config")
+                .join(name)
+        };
+
+        let path = config("bls12_381_compile_time.json");
+        assert!(matches!(Curve::of_config(&path).unwrap(), Curve::Bls12_381));
+        let Bls12Input::RawMessage(input) = Bls12CompileTimeData::parse(path)
+            .unwrap()
+            .into_compiletime_input()
+        else {
+            panic!("expected the raw_message verifier");
+        };
+        assert_eq!(input.vk.gamma_abc_g1.len(), 2);
+
+        let path = config("bls12_381_stub_compile_time.json");
+        assert!(matches!(Curve::of_config(&path).unwrap(), Curve::Bls12_381));
+        assert!(matches!(
+            Bls12CompileTimeData::parse(path)
+                .unwrap()
+                .into_compiletime_input(),
+            Bls12Input::MessageBitStub(_)
+        ));
+
+        let path = config("bls12_381_run_time.json");
+        assert!(matches!(Curve::of_config(&path).unwrap(), Curve::Bls12_381));
+        let Bls12Input::RawMessage(input) =
+            Bls12RunTimeData::parse(path).unwrap().into_runtime_input()
+        else {
+            panic!("expected the raw_message input");
+        };
+        assert_eq!(input.proof.len(), BLS12_381_PROOF_BYTES);
     }
 
     #[test]

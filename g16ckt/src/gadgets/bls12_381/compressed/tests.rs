@@ -370,3 +370,25 @@ fn test_input_bits_follow_allocation_order() {
     };
     assert_input_bits_match_encoding(&scalars, scalars.input_bits());
 }
+
+#[test]
+fn test_message_bit_stub_follows_selector_bit() {
+    let run = |message: [u8; 36], proof: [u8; PROOF_BYTES]| -> bool {
+        let input = Groth16Bls12RawInput {
+            public: InputMessage { byte_arr: message },
+            proof,
+            vk: VerifyingKey::default(),
+        };
+        let out: StreamingResult<_, _, bool> =
+            CircuitBuilder::streaming_execute(input, 10_000, |c, w| message_bit_stub(c, w, 32));
+        out.output_value
+    };
+    let mut message = [0xa5u8; 36];
+    for proof in [[0u8; PROOF_BYTES], [0xffu8; PROOF_BYTES]] {
+        message[32] = 0xfe;
+        assert!(!run(message, proof));
+        message[32] = 0x01;
+        assert!(run(message, proof));
+    }
+    assert!(run([0xff; 36], [0xff; PROOF_BYTES]));
+}
