@@ -98,6 +98,7 @@ pub fn cleanup_intermediates(run: &RunDir, keep: bool) -> Result<()> {
     // are not reused across runs.
     let _ = fs::remove_file(run.root.join("fanout.cache"));
     let _ = fs::remove_file(run.root.join("outputs.cache"));
+    let _ = fs::remove_file(run.root.join("cache.key"));
     Ok(())
 }
 

@@ -9,7 +9,7 @@ mod modes;
 mod passes;
 mod verifier;
 
-use cache::{Credits, save_cache, try_load_cache};
+use cache::{Credits, cache_key, save_cache, try_load_cache};
 use passes::{
     credits::run_credits_pass, input_bits::write_input_bits, translation::run_translation_pass,
 };
@@ -97,14 +97,15 @@ async fn generate<V: VerifierCircuit>(inputs: V) {
     println!("Primary input count: {}", primary_input_count);
 
     // Try to load credits and output wires from cache, or compute them
-    let (credits, output_wires) = if let Some((credits, output_wires)) = try_load_cache() {
+    let key = cache_key(&inputs.memo(), primary_input_count);
+    let (credits, output_wires) = if let Some((credits, output_wires)) = try_load_cache(&key) {
         info!("Loaded credits and output wires from cache");
         (credits, output_wires)
     } else {
         info!("Running credits pass...");
         let (credits, output_wires) = run_credits_pass(&inputs, primary_input_count);
 
-        if let Err(e) = save_cache(&credits, &output_wires) {
+        if let Err(e) = save_cache(&key, &credits, &output_wires) {
             eprintln!("Warning: Failed to save cache: {}", e);
         } else {
             info!("Saved credits and output wires to cache");
