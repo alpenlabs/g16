@@ -50,6 +50,8 @@ On failure: nothing is cleaned, `latest` is not updated.
 cargo run -p g16-pipeline --release -- gen-bls12-381 --vk /path/to/vk.bin
 ```
 
+The BLS12-381 circuit has about 30.3 billion wires, more than the 34-bit wire IDs of the v5a format in ckt v0.4.0 can address. This branch builds against a ckt branch with 40-bit v5a wire IDs (v5a version 0x07), so v5a files written by ckt v0.4.0 are not readable here.
+
 The circuit's inputs are a 36-byte raw public input followed by a 192-byte compressed proof (`A || B || C`, Zcash encoding as written by arkworks `serialize_compressed`). The circuit decompresses and subgroup-checks the points, and uses `BLAKE3(raw_public_input)` read big-endian with the top 3 bits cleared as the public input. The v5a memo is `BLAKE3` of the compressed verifying key.
 
 There is no SP1 BLS12-381 proof format yet. `sample-bls12-381` writes a verifying key and proof for a small sample relation so the circuit can be exercised end to end:
