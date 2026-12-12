@@ -14,6 +14,7 @@ ckt-fmtv5-types = { git = "https://github.com/alpenlabs/ckt", tag = "v0.4.0", fe
 ckt-lvl = { git = "https://github.com/alpenlabs/ckt", tag = "v0.4.0" }
 
 ark-serialize = "0.5.0"
+g16ckt = { path = "../g16ckt" }
 
 num-bigint = "0.4"
 serde_json = "1"

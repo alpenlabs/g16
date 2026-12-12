@@ -2,6 +2,7 @@
 
 use ark_ff::{AdditiveGroup, Field, Fp2Config};
 use circuit_component_macro::component;
+use num_bigint::BigUint;
 use num_traits::Zero;
 
 use super::fp::{self, ArkFp};
@@ -242,6 +243,68 @@ impl Fp2 {
             c1: fp::select(circuit, &a.c1, &b.c1, s),
         }
     }
+
+    /// `a^e` for a constant exponent, by left-to-right square and multiply.
+    pub fn pow_by_constant<C: CircuitContext>(
+        circuit: &mut C,
+        a: &Self,
+        exponent: &BigUint,
+    ) -> Self {
+        if exponent.is_zero() {
+            return Self::one();
+        }
+        let mut acc = a.clone();
+        for i in (0..exponent.bits() - 1).rev() {
+            acc = Self::square(circuit, &acc);
+            if exponent.bit(i) {
+                acc = Self::mul(circuit, &acc, a);
+            }
+        }
+        acc
+    }
+
+    /// Square root for `p = 3 mod 4` (eprint 2012/685, algorithm 9) and whether `a` is a
+    /// square; the root is correct whenever the flag is set.
+    pub fn sqrt<C: CircuitContext>(circuit: &mut C, a: &Self) -> (Self, WireId) {
+        let p = fp::modulus();
+        let a1 = Self::pow_by_constant(circuit, a, &((p - 3u32) >> 2));
+        let x0 = Self::mul(circuit, &a1, a);
+        let alpha = Self::mul(circuit, &a1, &x0);
+
+        // alpha = -1: the root is u * x0
+        let alpha_is_minus_one = Self::equal_constant(circuit, &alpha, &-ArkFp2::ONE);
+        let u_x0 = Self {
+            c0: fp::neg(circuit, &x0.c1),
+            c1: x0.c0.clone(),
+        };
+        // otherwise: (1 + alpha)^((p - 1) / 2) * x0
+        let one_plus_alpha = Self::add_constant(circuit, &alpha, &ArkFp2::ONE);
+        let b = Self::pow_by_constant(circuit, &one_plus_alpha, &((p - 1u32) >> 1));
+        let b_x0 = Self::mul(circuit, &b, &x0);
+
+        let root = Self::select(circuit, &u_x0, &b_x0, alpha_is_minus_one);
+        let root_squared = Self::square(circuit, &root);
+        let is_square = Self::equal(circuit, &root_squared, a);
+        (root, is_square)
+    }
+
+    /// Whether `a > -a` in the order that compares `c1` first, then `c0`.
+    pub fn is_lexicographically_largest<C: CircuitContext>(circuit: &mut C, a: &Self) -> WireId {
+        let c1_is_zero = fp::is_zero(circuit, &a.c1);
+        let c0_largest = fp::is_lexicographically_largest(circuit, &a.c0);
+        let c1_largest = fp::is_lexicographically_largest(circuit, &a.c1);
+        select_bit(circuit, c0_largest, c1_largest, c1_is_zero)
+    }
+}
+
+/// `s ? a : b` on single wires.
+pub fn select_bit<C: CircuitContext>(circuit: &mut C, a: WireId, b: WireId, s: WireId) -> WireId {
+    let diff = circuit.issue_wire();
+    circuit.add_gate(Gate::xor(a, b, diff));
+    let masked = and(circuit, s, diff);
+    let out = circuit.issue_wire();
+    circuit.add_gate(Gate::xor(b, masked, out));
+    out
 }
 
 pub fn and<C: CircuitContext>(circuit: &mut C, a: WireId, b: WireId) -> WireId {

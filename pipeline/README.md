@@ -42,6 +42,26 @@ On failure: nothing is cleaned, `latest` is not updated.
 
 **Note**: Runs should not be done in parallel in the same `runs_dir` in order to avoid unexpected behavior or failed runs.
 
+## BLS12-381
+
+`gen-bls12-381` generates the same v5c circuit shape for a Groth16 verifier over BLS12-381. It takes an arkworks-compressed `VerifyingKey<Bls12_381>` with exactly one public input instead of an SP1 vkey hash:
+
+```sh
+cargo run -p g16-pipeline --release -- gen-bls12-381 --vk /path/to/vk.bin
+```
+
+The circuit's inputs are a 36-byte raw public input followed by a 192-byte compressed proof (`A || B || C`, Zcash encoding as written by arkworks `serialize_compressed`). The circuit decompresses and subgroup-checks the points, and uses `BLAKE3(raw_public_input)` read big-endian with the top 3 bits cleared as the public input. The v5a memo is `BLAKE3` of the compressed verifying key.
+
+There is no SP1 BLS12-381 proof format yet. `sample-bls12-381` writes a verifying key and proof for a small sample relation so the circuit can be exercised end to end:
+
+```sh
+cargo run -p g16-pipeline --release -- sample-bls12-381 --out sample
+cargo run -p g16-pipeline --release -- gen-bls12-381 --vk sample/vk.bin
+cd pipeline-runs/latest && ../../target/release/g16gen write-input-bits ../../sample/run_time.json
+```
+
+`write-input-bits` writes `inputs.txt`, which `gobbletest e2e v5c.ckt inputs.txt` from [alpenlabs/ckt](https://github.com/alpenlabs/ckt) runs through execution, garbling and evaluation.
+
 ## Requirements on the SP1 program
 
 These are properties of the verifier circuit (baked in by `g16gen`), not of the pipeline. The pipeline does not check them; the constraints surface downstream when proofs are run against the resulting circuit.

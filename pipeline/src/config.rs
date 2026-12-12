@@ -27,3 +27,14 @@ pub fn write_compile_time_json(out_path: &Path, compile: &CompileTimeInputs) -> 
         .with_context(|| format!("failed to write {:?}", out_path))?;
     Ok(())
 }
+
+/// `compile_time.json` for the BLS12-381 verifier: the arkworks-compressed VK.
+pub fn write_bls12_381_compile_time_json(out_path: &Path, vk_bytes: &[u8]) -> Result<()> {
+    let json = json!({
+        "curve": "bls12_381",
+        "groth16_vk_bytes": vk_bytes,
+    });
+    fs::write(out_path, serde_json::to_vec_pretty(&json)?)
+        .with_context(|| format!("failed to write {:?}", out_path))?;
+    Ok(())
+}

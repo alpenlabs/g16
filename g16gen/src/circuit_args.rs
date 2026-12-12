@@ -4,11 +4,12 @@ use g16ckt::{
     ark::{CurveGroup, ark_serialize::CanonicalDeserialize},
     gadgets::{
         bigint::BigUint,
+        bls12_381::compressed::{Groth16Bls12RawInput, PROOF_BYTES as BLS12_381_PROOF_BYTES},
         groth16::{Groth16VerifyCompressedRawInput, ProofType},
         hash::blake3::InputMessage,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 
 /// Size of raw input message
 /// Raw input is concatenation of multiple serialized fields (say deposit index and operator pub key)
@@ -22,6 +23,33 @@ const COMPRESSED_PROOF_SIZE: usize = 128;
 /// We use default proof type of GNARK
 /// This dictates how the `RunTimeData::groth16_proof` is deserialized
 const DEFAULT_PROOF_TYPE: ProofType = ProofType::GNARK;
+
+/// Pairing curve of the Groth16 verifier, read from the `curve` field of either config.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Curve {
+    /// SP1 v6 Groth16 proofs
+    #[default]
+    Bn254,
+    /// Groth16 proofs with a single public input, `BLAKE3(raw_public_input)`
+    Bls12_381,
+}
+
+#[derive(Deserialize)]
+struct CurveTag {
+    #[serde(default)]
+    curve: Curve,
+}
+
+fn parse_json<T: DeserializeOwned>(path: &PathBuf) -> Result<T, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+impl Curve {
+    pub(crate) fn of_config(path: &PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(parse_json::<CurveTag>(path)?.curve)
+    }
+}
 
 /// Parameters required to generate binary circuit
 /// Example in example_config/compile_time.json
@@ -172,6 +200,67 @@ impl RunTimeData {
             vk,
             vk_hash_bytes,
             proof_type: DEFAULT_PROOF_TYPE,
+        }
+    }
+}
+
+/// BLS12-381 compile-time parameters.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Bls12CompileTimeData {
+    /// arkworks-compressed `VerifyingKey<Bls12_381>` with exactly one public input
+    groth16_vk_bytes: Vec<u8>,
+}
+
+impl Bls12CompileTimeData {
+    pub(crate) fn parse(path: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        parse_json(&path)
+    }
+
+    /// Runtime fields are zero; they do not change the circuit.
+    pub(crate) fn into_compiletime_input(self) -> Groth16Bls12RawInput<INPUT_MESSAGE_LEN> {
+        let vk = ark_groth16::VerifyingKey::deserialize_compressed(&self.groth16_vk_bytes[..])
+            .expect("BLS12-381 verifying key");
+        assert_eq!(
+            vk.gamma_abc_g1.len(),
+            2,
+            "expected a verifying key with one public input"
+        );
+        Groth16Bls12RawInput {
+            public: InputMessage {
+                byte_arr: [0; INPUT_MESSAGE_LEN],
+            },
+            proof: [0; BLS12_381_PROOF_BYTES],
+            vk,
+        }
+    }
+}
+
+/// BLS12-381 runtime data: a 192-byte compressed proof and the raw public input.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Bls12RunTimeData {
+    groth16_proof: Vec<u8>,
+    raw_public_input: Vec<u8>,
+}
+
+impl Bls12RunTimeData {
+    pub(crate) fn parse(path: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        parse_json(&path)
+    }
+
+    /// The verifying key is a placeholder; it does not change the input bits.
+    pub(crate) fn into_runtime_input(self) -> Groth16Bls12RawInput<INPUT_MESSAGE_LEN> {
+        Groth16Bls12RawInput {
+            public: InputMessage {
+                byte_arr: self
+                    .raw_public_input
+                    .try_into()
+                    .expect("36-byte raw public input"),
+            },
+            proof: self
+                .groth16_proof
+                .try_into()
+                .expect("192-byte compressed proof"),
+            vk: ark_groth16::VerifyingKey::default(),
         }
     }
 }

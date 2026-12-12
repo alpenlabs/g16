@@ -2,6 +2,7 @@
 //!
 //! Elements of every field are carried in Montgomery form with `R = 2^381`.
 
+pub mod compressed;
 pub mod curve;
 pub mod fp;
 pub mod fp12;
@@ -11,6 +12,7 @@ pub mod g1;
 pub mod g2;
 pub mod groth16;
 pub mod pairing;
+pub mod sample;
 
 #[cfg(test)]
 pub(crate) mod test_utils;

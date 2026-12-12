@@ -20,6 +20,16 @@ pub use gadgets::{
     groth16::{Groth16VerifyInput, Groth16VerifyInputWires},
     groth16_verify, groth16_verify_compressed,
 };
+// BLS12-381 Groth16 verifier entry points
+pub use gadgets::bls12_381::{
+    compressed::{
+        Groth16Bls12CompressedInput, Groth16Bls12CompressedInputWires, Groth16Bls12RawInput,
+        Groth16Bls12RawInputWires, groth16_verify_compressed as groth16_bls12_verify_compressed,
+        groth16_verify_compressed_over_raw_public_input as groth16_bls12_verify_compressed_over_raw_public_input,
+        raw_public_input_scalar as bls12_raw_public_input_scalar,
+    },
+    groth16::{Groth16Bls12Input, Groth16Bls12InputWires, groth16_verify as groth16_bls12_verify},
+};
 pub use logging::init_tracing;
 pub use math::*;
 

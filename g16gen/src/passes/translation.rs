@@ -3,19 +3,16 @@ use std::time::Instant;
 use g16ckt::{
     WireId,
     circuit::{StreamingMode, component_meta::ComponentMetaBuilder},
-    gadgets::groth16::{
-        Groth16VerifyCompressedRawInput, groth16_verify_compressed_over_raw_public_input,
-    },
 };
 use tracing::info;
 
-use crate::modes::translate::TranslationMode;
+use crate::{modes::translate::TranslationMode, verifier::VerifierCircuit};
 
 const OUTPUT_FILE: &str = "g16.ckt";
 
 /// Run the translation pass to generate the circuit file
-pub async fn run_translation_pass<const N: usize>(
-    inputs: &Groth16VerifyCompressedRawInput<N>,
+pub async fn run_translation_pass<V: VerifierCircuit>(
+    inputs: &V,
     primary_input_count: usize,
     credits: Vec<u32>,
     output_wires: Vec<WireId>,
@@ -26,8 +23,7 @@ pub async fn run_translation_pass<const N: usize>(
     let metadata_start = Instant::now();
     // Run circuit construction in metadata mode
     let meta_output_wires = {
-        let ok =
-            groth16_verify_compressed_over_raw_public_input(&mut metadata_mode, &allocated_inputs);
+        let ok = V::verify(&mut metadata_mode, &allocated_inputs);
         vec![ok]
     };
     let metadata_time = metadata_start.elapsed();
@@ -41,7 +37,7 @@ pub async fn run_translation_pass<const N: usize>(
             OUTPUT_FILE,
             primary_input_count as u64,
             output_wires.clone(),
-            inputs.vk_hash_bytes,
+            inputs.memo(),
         )
         .await,
         inputs,
@@ -51,7 +47,7 @@ pub async fn run_translation_pass<const N: usize>(
     let translation_start = Instant::now();
     // Run the translation pass
     let translation_output_wires = {
-        let ok = groth16_verify_compressed_over_raw_public_input(&mut ctx, &allocated_inputs);
+        let ok = V::verify(&mut ctx, &allocated_inputs);
         vec![ok]
     };
 
@@ -60,8 +56,7 @@ pub async fn run_translation_pass<const N: usize>(
     let elapsed_translation = translation_start.elapsed();
     info!(
         "Completed translation pass ({} inputs) in {:?}",
-        N * 8,
-        elapsed_translation
+        primary_input_count, elapsed_translation
     );
     ctx.get_mut_mode().unwrap().finish();
 }

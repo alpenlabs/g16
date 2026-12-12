@@ -29,6 +29,10 @@ g16gen/
 │       └── input_bits.rs    # Input bits extraction
 ```
 
+## Curves
+
+Both config files take an optional `curve` field: `bn254` (default, the SP1 v6 verifier) or `bls12_381`. A BLS12-381 compile-time config holds only `groth16_vk_bytes`, an arkworks-compressed verifying key with one public input; its run-time config holds a 192-byte compressed `groth16_proof` and the 36-byte `raw_public_input`. See `example_config/bls12_381_*.json`.
+
 ## Commands
 
 ### `generate [path_to_config_file]`

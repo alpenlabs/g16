@@ -1,19 +1,23 @@
 use std::path::PathBuf;
 
-use g16ckt::{WireId, circuit::CircuitInput, gadgets::groth16::Groth16VerifyCompressedRawInput};
+use g16ckt::WireId;
 use tracing::info;
 
 mod cache;
 mod circuit_args;
 mod modes;
 mod passes;
+mod verifier;
 
 use cache::{save_cache, try_load_cache};
 use passes::{
     credits::run_credits_pass, input_bits::write_input_bits, translation::run_translation_pass,
 };
 
-use crate::circuit_args::{CompileTimeData, RunTimeData};
+use crate::{
+    circuit_args::{Bls12CompileTimeData, Bls12RunTimeData, CompileTimeData, Curve, RunTimeData},
+    verifier::VerifierCircuit,
+};
 
 #[derive(Debug)]
 enum Command {
@@ -75,11 +79,21 @@ fn print_help() {
 }
 
 async fn run_generate(conf: PathBuf) {
-    let parsed_data = CompileTimeData::parse(conf).expect("expect data is parsed");
-    let inputs = parsed_data.into_compiletime_input();
+    match Curve::of_config(&conf).expect("expect data is parsed") {
+        Curve::Bn254 => {
+            let parsed = CompileTimeData::parse(conf).expect("expect data is parsed");
+            generate(parsed.into_compiletime_input()).await
+        }
+        Curve::Bls12_381 => {
+            let parsed = Bls12CompileTimeData::parse(conf).expect("expect data is parsed");
+            generate(parsed.into_compiletime_input()).await
+        }
+    }
+}
 
+async fn generate<V: VerifierCircuit>(inputs: V) {
     let input_wires = inputs.allocate(|| WireId(0)); // Dummy wire generator
-    let primary_input_count = Groth16VerifyCompressedRawInput::collect_wire_ids(&input_wires).len();
+    let primary_input_count = V::collect_wire_ids(&input_wires).len();
     println!("Primary input count: {}", primary_input_count);
 
     // Try to load credits and output wires from cache, or compute them
@@ -106,19 +120,31 @@ async fn run_generate(conf: PathBuf) {
 }
 
 async fn run_write_input_bits(conf: PathBuf) {
-    let parsed_data = RunTimeData::parse(conf).expect("expect data is parsed");
-    let inputs = parsed_data.into_runtime_input();
-
-    let input_wires = inputs.allocate(|| WireId(0)); // Dummy wire generator
-    let primary_input_count = Groth16VerifyCompressedRawInput::collect_wire_ids(&input_wires).len();
-    println!("Primary input count: {}", primary_input_count);
-
-    info!("Writing input bits to file...");
-    if let Err(e) = write_input_bits(&inputs) {
+    let result = match Curve::of_config(&conf).expect("expect data is parsed") {
+        Curve::Bn254 => {
+            let parsed = RunTimeData::parse(conf).expect("expect data is parsed");
+            write_bits(parsed.into_runtime_input())
+        }
+        Curve::Bls12_381 => {
+            let parsed = Bls12RunTimeData::parse(conf).expect("expect data is parsed");
+            write_bits(parsed.into_runtime_input())
+        }
+    };
+    if let Err(e) = result {
         eprintln!("Error writing input bits: {}", e);
         std::process::exit(1);
     }
     info!("Input bits written successfully!");
+}
+
+fn write_bits<V: VerifierCircuit>(inputs: V) -> std::io::Result<()> {
+    let input_wires = inputs.allocate(|| WireId(0)); // Dummy wire generator
+    println!(
+        "Primary input count: {}",
+        V::collect_wire_ids(&input_wires).len()
+    );
+    info!("Writing input bits to file...");
+    write_input_bits(&inputs)
 }
 
 #[monoio::main]

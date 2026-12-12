@@ -28,6 +28,8 @@ Note: This requires around 44 GB of RAM to run unthrottled.
 
 Output lands in `./pipeline-runs/run-YYYYMMDD-HHMMSS/v5c.ckt`. See [`pipeline/README.md`](pipeline/README.md) for flags, how to produce `vk.bin`, and the SP1 program requirements (the guest must enable the `sp1-zkvm` `blake3` feature, and `public_values` must be 36 bytes).
 
+A Groth16 verifier over BLS12-381 is available alongside it (`g16ckt/src/gadgets/bls12_381`, `gen-bls12-381` in the pipeline); see [`pipeline/README.md`](pipeline/README.md#bls12-381).
+
 For the lower-level v5a generation commands invoked by the pipeline, see [`g16gen/README.md`](g16gen/README.md).
 
 ## Acknowledgements

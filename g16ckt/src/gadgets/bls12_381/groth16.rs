@@ -15,10 +15,10 @@ use ark_groth16::{Proof, VerifyingKey};
 
 use super::{
     fp::{self, ArkFp},
-    fp2::{Fp2, and_all},
+    fp2::and_all,
     fp12::Fp12,
-    g1::{self, ArkFr, FR_BITS},
-    g2,
+    g1::{self, ArkFr, FR_BITS, G1},
+    g2::{self, G2},
     pairing::{G2Arg, final_exponentiation, multi_miller_loop},
 };
 use crate::{
@@ -135,46 +135,51 @@ pub fn groth16_verify<C: CircuitContext>(
     circuit: &mut C,
     input: &Groth16Bls12InputWires,
 ) -> WireId {
-    let vk = &input.vk;
-    assert_eq!(
-        vk.gamma_abc_g1.len(),
-        input.public.len() + 1,
-        "verifying key does not match the number of public inputs"
-    );
-
-    let scalars_ok: Vec<WireId> = input
-        .public
-        .iter()
-        .map(|s| g1::is_canonical_scalar(circuit, s))
-        .collect();
-
     let (a, a_ok) = g1::from_raw_affine(circuit, &input.a[0], &input.a[1]);
     let (b, b_ok) = g2::from_raw_affine(circuit, &input.b);
     let (c, c_ok) = g1::from_raw_affine(circuit, &input.c[0], &input.c[1]);
+    let equation = groth16_verify_points(circuit, &input.public, &a, &b, &c, &input.vk);
+    and_all(circuit, [a_ok, b_ok, c_ok, equation])
+}
+
+/// The verification equation over already-validated affine subgroup points (`z = 1`),
+/// together with canonicity of the public scalars.
+pub fn groth16_verify_points<C: CircuitContext>(
+    circuit: &mut C,
+    public: &[BigIntWires],
+    a: &G1,
+    b: &G2,
+    c: &G1,
+    vk: &VerifyingKey<Bls12_381>,
+) -> WireId {
+    assert_eq!(
+        vk.gamma_abc_g1.len(),
+        public.len() + 1,
+        "verifying key does not match the number of public inputs"
+    );
+
+    let scalars_ok: Vec<WireId> = public
+        .iter()
+        .map(|s| g1::is_canonical_scalar(circuit, s))
+        .collect();
 
     let bases: Vec<_> = vk.gamma_abc_g1[1..]
         .iter()
         .map(|p| p.into_group())
         .collect();
-    let vk_x = g1::msm_with_constant_bases(
-        circuit,
-        &vk.gamma_abc_g1[0].into_group(),
-        &input.public,
-        &bases,
-    );
-    let (vk_x_x, vk_x_y, vk_x_ok) = g1::G1::to_affine(circuit, &vk_x);
+    let vk_x =
+        g1::msm_with_constant_bases(circuit, &vk.gamma_abc_g1[0].into_group(), public, &bases);
+    let (vk_x_x, vk_x_y, vk_x_ok) = G1::to_affine(circuit, &vk_x);
 
     let ml = multi_miller_loop(
         circuit,
-        &[(a.x, a.y), (vk_x_x, vk_x_y), (c.x, c.y)],
+        &[
+            (a.x.clone(), a.y.clone()),
+            (vk_x_x, vk_x_y),
+            (c.x.clone(), c.y.clone()),
+        ],
         vec![
-            G2Arg::Wires(
-                Fp2 {
-                    c0: b.x.c0.clone(),
-                    c1: b.x.c1.clone(),
-                },
-                b.y.clone(),
-            ),
+            G2Arg::Wires(b.x.clone(), b.y.clone()),
             G2Arg::Constant((-vk.gamma_g2.into_group()).into_affine()),
             G2Arg::Constant((-vk.delta_g2.into_group()).into_affine()),
         ],
@@ -186,7 +191,7 @@ pub fn groth16_verify<C: CircuitContext>(
         circuit,
         scalars_ok
             .into_iter()
-            .chain([a_ok, b_ok, c_ok, vk_x_ok, fe_ok, equation_holds]),
+            .chain([vk_x_ok, fe_ok, equation_holds]),
     )
 }
 

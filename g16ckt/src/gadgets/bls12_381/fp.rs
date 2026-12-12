@@ -11,7 +11,8 @@ use num_bigint::BigUint;
 use num_traits::{One, Zero};
 
 use crate::{
-    CircuitContext, WireId,
+    CircuitContext, Gate, WireId,
+    circuit::FALSE_WIRE,
     gadgets::bigint::{self, BigIntWires},
 };
 
@@ -265,6 +266,32 @@ pub fn to_montgomery<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> Big
     let r2 = to_biguint(&(CONSTANTS.r_mod_p * CONSTANTS.r_mod_p));
     let product = bigint::mul_by_constant(circuit, a, &r2);
     montgomery_reduce(circuit, &product)
+}
+
+/// Convert Montgomery-form wires back to standard form.
+pub fn from_montgomery_wires<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
+    let wide = a
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(FALSE_WIRE, N_BITS));
+    montgomery_reduce(circuit, &BigIntWires::from_bits(wide))
+}
+
+/// `(a^((p + 1) / 4), a is a square)`; the root is correct whenever the flag is set.
+pub fn sqrt<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> (BigIntWires, WireId) {
+    let root = pow_by_constant(circuit, a, &((&CONSTANTS.modulus + 1u32) >> 2));
+    let root_squared = square(circuit, &root);
+    let is_square = equal(circuit, &root_squared, a);
+    (root, is_square)
+}
+
+/// Whether `a > -a`, i.e. `a > (p - 1) / 2` in standard form.
+pub fn is_lexicographically_largest<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> WireId {
+    let standard = from_montgomery_wires(circuit, a);
+    let small = bigint::less_than_constant(circuit, &standard, &CONSTANTS.half_modulus);
+    let largest = circuit.issue_wire();
+    circuit.add_gate(Gate::not(small, largest));
+    largest
 }
 
 #[cfg(test)]

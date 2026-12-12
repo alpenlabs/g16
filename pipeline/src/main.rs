@@ -1,6 +1,7 @@
 mod config;
 mod proof;
 mod run_dir;
+mod sample;
 mod steps;
 
 use std::{
@@ -36,6 +37,30 @@ enum Cmd {
         #[arg(long)]
         keep_intermediate: bool,
     },
+    /// Generate a v5c BLS12-381 Groth16 verifier circuit from a verifying key.
+    #[command(name = "gen-bls12-381")]
+    GenBls12_381 {
+        /// arkworks-compressed `VerifyingKey<Bls12_381>` with exactly one public input,
+        /// `BLAKE3(raw_public_input)`.
+        #[arg(long)]
+        vk: PathBuf,
+        #[arg(long, env = "G16_PIPELINE_RUNS", default_value = "pipeline-runs")]
+        runs_dir: PathBuf,
+        #[arg(long)]
+        keep_intermediate: bool,
+    },
+    /// Write a sample BLS12-381 verifying key and proof for `gen-bls12-381`.
+    #[command(name = "sample-bls12-381")]
+    SampleBls12_381 {
+        /// Output directory for `vk.bin` and `run_time.json`.
+        #[arg(long)]
+        out: PathBuf,
+        /// 36-byte raw public input as hex; defaults to a fixed message.
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
 }
 
 #[monoio::main]
@@ -48,7 +73,15 @@ async fn main() {
             vkey,
             runs_dir,
             keep_intermediate,
-        } => run_gen(vkey, runs_dir, keep_intermediate).await,
+        } => run_gen(Target::Sp1(vkey), runs_dir, keep_intermediate).await,
+        Cmd::GenBls12_381 {
+            vk,
+            runs_dir,
+            keep_intermediate,
+        } => run_gen(Target::Bls12_381(vk), runs_dir, keep_intermediate).await,
+        Cmd::SampleBls12_381 { out, message, seed } => {
+            sample::write_bls12_381_sample(&out, message.as_deref(), seed)
+        }
     };
 
     if let Err(e) = result {
@@ -57,12 +90,41 @@ async fn main() {
     }
 }
 
-async fn run_gen(vkey_path: PathBuf, runs_dir: PathBuf, keep_intermediate: bool) -> Result<()> {
+/// What the circuit verifies, and the file it is derived from.
+enum Target {
+    /// SP1 v6 Groth16 over BN254, from a 32-byte program vkey hash
+    Sp1(PathBuf),
+    /// Groth16 over BLS12-381, from an arkworks-compressed verifying key
+    Bls12_381(PathBuf),
+}
+
+impl Target {
+    fn path(&self) -> &Path {
+        match self {
+            Target::Sp1(p) | Target::Bls12_381(p) => p,
+        }
+    }
+
+    fn write_compile_time_json(&self, out: &Path) -> Result<()> {
+        match self {
+            Target::Sp1(path) => {
+                let compile = proof::load_from_vkey_file(path)?;
+                config::write_compile_time_json(out, &compile)
+            }
+            Target::Bls12_381(path) => {
+                let vk = fs::read(path).with_context(|| format!("failed to read {:?}", path))?;
+                config::write_bls12_381_compile_time_json(out, &vk)
+            }
+        }
+    }
+}
+
+async fn run_gen(target: Target, runs_dir: PathBuf, keep_intermediate: bool) -> Result<()> {
     let total_start = Instant::now();
 
-    let vkey_path = fs::canonicalize(&vkey_path)
-        .with_context(|| format!("failed to resolve --vkey {:?}", vkey_path))?;
-    let source_label = vkey_path.display().to_string();
+    let source_path = fs::canonicalize(target.path())
+        .with_context(|| format!("failed to resolve {:?}", target.path()))?;
+    let source_label = source_path.display().to_string();
 
     fs::create_dir_all(&runs_dir)
         .with_context(|| format!("failed to create --runs-dir {:?}", runs_dir))?;
@@ -74,7 +136,7 @@ async fn run_gen(vkey_path: PathBuf, runs_dir: PathBuf, keep_intermediate: bool)
 
     let mut timings: Vec<StepTiming> = Vec::new();
 
-    let success = match drive_gen(&vkey_path, &run, &mut timings).await {
+    let success = match drive_gen(&target, &run, &mut timings).await {
         Ok(()) => true,
         Err(e) => {
             error!(error = %e, "pipeline failed");
@@ -97,10 +159,9 @@ async fn run_gen(vkey_path: PathBuf, runs_dir: PathBuf, keep_intermediate: bool)
     Ok(())
 }
 
-async fn drive_gen(vkey_path: &Path, run: &RunDir, timings: &mut Vec<StepTiming>) -> Result<()> {
+async fn drive_gen(target: &Target, run: &RunDir, timings: &mut Vec<StepTiming>) -> Result<()> {
     let t = Instant::now();
-    let compile = proof::load_from_vkey_file(vkey_path)?;
-    config::write_compile_time_json(&run.compile_time_json(), &compile)?;
+    target.write_compile_time_json(&run.compile_time_json())?;
     timings.push(StepTiming {
         name: "synth-config",
         duration: t.elapsed(),
