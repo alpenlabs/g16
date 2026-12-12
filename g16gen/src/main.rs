@@ -113,11 +113,18 @@ async fn generate<V: VerifierCircuit>(inputs: V) {
 
         if let Err(e) = save_cache(&key, &credits, &output_wires) {
             eprintln!("Warning: Failed to save cache: {}", e);
+            (Credits::Owned(credits), output_wires)
         } else {
             info!("Saved credits and output wires to cache");
+            // Continue from the mapped cache file when it loads, else from the credits in memory.
+            match try_load_cache(&key) {
+                Some(cached) => {
+                    drop(credits);
+                    cached
+                }
+                None => (Credits::Owned(credits), output_wires),
+            }
         }
-
-        (Credits::Owned(credits), output_wires)
     };
 
     // Run translation pass
