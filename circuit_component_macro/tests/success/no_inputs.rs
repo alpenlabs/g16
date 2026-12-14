@@ -2,6 +2,8 @@ use circuit_component_macro::component;
 
 // Minimal streaming layer stubs expected by the macro
 mod circuit {
+    pub use streaming::*;
+
     pub mod streaming {
         use crate::WireId;
         pub type ComponentKey = [u8; 8];
