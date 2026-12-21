@@ -13,6 +13,8 @@ use crate::{
     },
 };
 
+mod inverse;
+
 /// A BLS12-381 base-field element on 381 wires, least significant bit first.
 /// Constructing wires checks their count only. Arithmetic assumes a canonical input.
 #[derive(Clone, Debug)]
@@ -235,7 +237,7 @@ mod tests {
     use crate::circuit::CircuitBuilder;
 
     // Compare the raw bits so accidental reduction during decoding cannot hide a bug.
-    fn assert_outputs(bits: &[bool], expected: &[NativeFq]) {
+    pub(super) fn assert_outputs(bits: &[bool], expected: &[NativeFq]) {
         assert_eq!(bits.len(), expected.len() * 381);
         for (actual, value) in bits.chunks_exact(381).zip(expected) {
             assert_eq!(actual, &value.into_bigint().to_bits_le()[..381]);
