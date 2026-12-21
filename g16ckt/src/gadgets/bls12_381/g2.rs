@@ -126,6 +126,57 @@ impl G2Projective {
         Self { x, y, z }
     }
 
+    /// Jacobian addition as in ark_ec 0.5 Projective::add_assign.
+    /// Either operand may be the identity. The exception flag is set for
+    /// equal or opposite finite points. Discard the sum when the flag is set.
+    pub fn add_montgomery_flagged(
+        circuit: &mut impl CircuitContext,
+        p: &Self,
+        q: &Self,
+    ) -> (Self, WireId) {
+        let z1_squared = Fq2::square_montgomery(circuit, &p.z);
+        let z2_squared = Fq2::square_montgomery(circuit, &q.z);
+        let u1 = Fq2::mul_montgomery(circuit, &p.x, &z2_squared);
+        let u2 = Fq2::mul_montgomery(circuit, &q.x, &z1_squared);
+        let z1_cubed = Fq2::mul_montgomery(circuit, &z1_squared, &p.z);
+        let z2_cubed = Fq2::mul_montgomery(circuit, &z2_squared, &q.z);
+        let s1 = Fq2::mul_montgomery(circuit, &p.y, &z2_cubed);
+        let s2 = Fq2::mul_montgomery(circuit, &q.y, &z1_cubed);
+
+        let h = Fq2::sub(circuit, &u2, &u1);
+        let twice_h = Fq2::double(circuit, &h);
+        let i = Fq2::square_montgomery(circuit, &twice_h);
+        let j = Fq2::mul_montgomery(circuit, &h, &i);
+        let delta = Fq2::sub(circuit, &s2, &s1);
+        let r = Fq2::double(circuit, &delta);
+        let v = Fq2::mul_montgomery(circuit, &u1, &i);
+
+        let r2 = Fq2::square_montgomery(circuit, &r);
+        let difference = Fq2::sub(circuit, &r2, &j);
+        let twice_v = Fq2::double(circuit, &v);
+        let x = Fq2::sub(circuit, &difference, &twice_v);
+        let vx = Fq2::sub(circuit, &v, &x);
+        let product = Fq2::mul_montgomery(circuit, &r, &vx);
+        let s1j = Fq2::mul_montgomery(circuit, &s1, &j);
+        let twice_s1j = Fq2::double(circuit, &s1j);
+        let y = Fq2::sub(circuit, &product, &twice_s1j);
+        let z1z2 = Fq2::mul_montgomery(circuit, &p.z, &q.z);
+        let z = Fq2::mul_montgomery(circuit, &twice_h, &z1z2);
+
+        let zero = Fq2::montgomery_constant(NativeFq2::ZERO);
+        let p_infinity = Fq2::equal(circuit, &p.z, &zero);
+        let q_infinity = Fq2::equal(circuit, &q.z, &zero);
+        let sum = Self::select(circuit, p, &Self { x, y, z }, q_infinity);
+        let sum = Self::select(circuit, q, &sum, p_infinity);
+
+        // H vanishes exactly when finite operands have the same affine X.
+        let same_x = Fq2::equal(circuit, &h, &zero);
+        let [finite, exception] = std::array::from_fn(|_| circuit.issue_wire());
+        circuit.add_gate(Gate::nor(p_infinity, q_infinity, finite));
+        circuit.add_gate(Gate::and(finite, same_x, exception));
+        (sum, exception)
+    }
+
     /// Normalize to (X/Z², Y/Z³, 1) and return the original Z ≠ 0 flag.
     /// For Z = 0, preserve the input and clear the flag. Callers requiring
     /// a finite point must check the flag separately from the curve equation.
@@ -257,6 +308,45 @@ mod tests {
             assert_eq!(result.output_value.len(), 4 * 2286);
             for (bits, expected) in result.output_value.chunks_exact(2286).zip(expected) {
                 assert_coordinates(bits, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn flagged_addition_matches_arkworks_and_marks_finite_exceptions() {
+        let p = rescaled(fq2(5, 7));
+        let same = rescaled(fq2(0, 3));
+        let q = NativeG2::generator().double().double();
+        let infinity = NativeG2::new_unchecked(fq2(4, 0), fq2(8, 0), NativeFq2::ZERO);
+        assert_eq!(p, same);
+        assert_ne!(p.z, same.z);
+        for (a, b, exceptional) in [
+            (p, q, false),
+            (q, p, false),
+            (same, NativeG2::generator(), false),
+            (p, p, true),
+            (p, same, true),
+            (p, -same, true),
+            (infinity, p, false),
+            (p, infinity, false),
+            (infinity, NativeG2::ZERO, false),
+        ] {
+            let mut input = [false; 4572];
+            input[..2286].copy_from_slice(&G2Projective::to_montgomery_bits(&a));
+            input[2286..].copy_from_slice(&G2Projective::to_montgomery_bits(&b));
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 32768, |ctx, wires| {
+                    let lhs = G2Projective::from_wires(&wires[..2286]).unwrap();
+                    let rhs = G2Projective::from_wires(&wires[2286..]).unwrap();
+                    let (sum, flag) = G2Projective::add_montgomery_flagged(ctx, &lhs, &rhs);
+                    let mut output = sum.to_wires_vec();
+                    output.push(flag);
+                    output
+                });
+            let (flag, bits) = result.output_value.split_last().unwrap();
+            assert_eq!(*flag, exceptional);
+            if !exceptional {
+                assert_coordinates(bits, a + b);
             }
         }
     }
