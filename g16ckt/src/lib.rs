@@ -26,7 +26,7 @@ pub use math::*;
 // All ark-* related items live under this module for clarity
 pub mod ark {
     pub mod bls12_381 {
-        pub use ark_bls12_381::{Bls12_381, Fq, Fq2, Fq6, Fr};
+        pub use ark_bls12_381::{Bls12_381, Fq, Fq2, Fq6, Fq12, Fr};
     }
 
     // Field traits and RNG utilities
