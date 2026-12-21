@@ -1,0 +1,89 @@
+use std::{env, fs};
+
+use ark_bn254::Fq;
+use ckt_fmtv5_types::{
+    GateType,
+    v5::a::reader::{CircuitReaderV5a, verify_v5a_checksum},
+};
+use g16ckt::{
+    FqWire, WireId,
+    circuit::{CircuitMode, FromWires, StreamingMode, component_meta::ComponentMetaBuilder},
+};
+
+use super::{fanout_ctr::FanoutCounter, translate::TranslationMode};
+
+const FQ_BITS: usize = 254;
+
+fn double_fq<M: CircuitMode<WireValue = bool>>(mode: M) -> (M, Vec<WireId>) {
+    let input = [false; FQ_BITS];
+    let (bits, meta) = ComponentMetaBuilder::new_with_input(&input);
+    let mut meta = StreamingMode::MetadataPass(meta);
+    let out = FqWire::double(&mut meta, &FqWire::from_wires(&bits).unwrap());
+    let (mut ctx, bits) = meta.to_root_ctx(mode, &input, &out.bits);
+    let out = FqWire::double(&mut ctx, &FqWire::from_wires(&bits).unwrap());
+    let StreamingMode::ExecutionPass(ctx) = ctx else {
+        unreachable!()
+    };
+    assert_eq!(ctx.gate_count.total_gate_count(), 2_031);
+    (ctx.mode, out.0.bits)
+}
+
+#[monoio::test]
+async fn bn254_doubling_gate_trace() {
+    let (mut counter, outputs) = double_fq(FanoutCounter::new(FQ_BITS));
+    let credits = counter.finish();
+    assert_eq!(credits.len(), 4_317);
+    let mut wires = vec![false; credits.len()];
+
+    let dir = env::temp_dir().join(format!("g16gen-double-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("double.ckt");
+    let mode = TranslationMode::new(
+        credits,
+        path.to_str().unwrap(),
+        FQ_BITS as u64,
+        outputs.clone(),
+        [0; 32],
+    )
+    .await;
+    let (mut writer, translated) = double_fq(mode);
+    writer.finish();
+    assert!(verify_v5a_checksum(&path).await.unwrap());
+    let mut reader = CircuitReaderV5a::open(&path).unwrap();
+    let header = reader.header();
+
+    // A high input exercises modular reduction. Evaluate the actual AND/XOR trace.
+    let x = -Fq::from(42u64);
+    wires[1] = true;
+    wires[2..2 + FQ_BITS].copy_from_slice(&FqWire::to_bits(x));
+    while let Some(block) = reader.next_block().await.unwrap() {
+        for gate in block {
+            let a = wires[gate.in1 as usize];
+            let b = wires[gate.in2 as usize];
+            wires[gate.out as usize] = match gate.gate_type {
+                GateType::XOR => a ^ b,
+                GateType::AND => a & b,
+            };
+        }
+    }
+    let actual: Vec<_> = reader
+        .outputs()
+        .iter()
+        .map(|&id| wires[id as usize])
+        .collect();
+    drop(reader);
+    fs::remove_dir_all(dir).unwrap();
+
+    assert_eq!(translated, outputs);
+    assert_eq!(actual, FqWire::to_bits(x + x));
+    assert_eq!((header.and_gates, header.xor_gates), (1_269, 2_792));
+    // The v5a checksum pins the ordered gates, wire IDs, credits and output order.
+    assert_eq!(
+        header.checksum,
+        [
+            0x70, 0xf5, 0xd5, 0x59, 0x8f, 0xb3, 0x16, 0x9c, 0x71, 0x45, 0x48, 0x07, 0x1d, 0x42,
+            0x08, 0x4e, 0xb7, 0xf2, 0x45, 0xc6, 0xcb, 0x3e, 0xcb, 0xf7, 0xa5, 0xb8, 0xd3, 0xfb,
+            0xfa, 0x7a, 0xfb, 0xee,
+        ]
+    );
+}
