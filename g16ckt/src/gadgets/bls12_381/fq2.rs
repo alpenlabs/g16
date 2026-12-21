@@ -72,6 +72,27 @@ impl Fq2 {
         Self(std::array::from_fn(|i| Fq::sub(circuit, &a.0[i], &b.0[i])))
     }
 
+    pub(super) fn neg(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        Self(a.0.each_ref().map(|c| Fq::neg(circuit, c)))
+    }
+
+    pub(super) fn double(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        Self(a.0.each_ref().map(|c| Fq::double(circuit, c)))
+    }
+
+    pub(super) fn triple(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        let twice = Self::double(circuit, a);
+        Self::add(circuit, &twice, a)
+    }
+
+    pub(super) fn half(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        Self(a.0.each_ref().map(|c| Fq::half(circuit, c)))
+    }
+
+    pub(super) fn div6(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        Self(a.0.each_ref().map(|c| Fq::div6(circuit, c)))
+    }
+
     pub fn conjugate(circuit: &mut impl CircuitContext, a: &Self) -> Self {
         let [a0, a1] = &a.0;
         Self([a0.clone(), Fq::neg(circuit, a1)])
