@@ -1,10 +1,9 @@
 # Field costs, pairing and BLS12-381 capacity
 
-**The current projection exceeds the v5a wire-ID limit by 10.38 billion.**
-The measured pairing alone exceeds capacity by 2.14 billion IDs.
-Keep full BLS generation blocked. This is a planning estimate for the
-five-input test key. The complete BLS verifier and its scratch trace have
-yet to be measured.
+**The five-input projection fits the 36-bit v5a wire-ID range.**
+It leaves 41.16 billion IDs free. Gate credits, component credits and
+scratch usage still need verification on the complete configuration.
+Keep full generation for this configuration blocked until those checks pass.
 
 ## Reproduce the measurements
 
@@ -87,22 +86,22 @@ measurements include X, Y and Z inputs. Use two G1 checks and one G2 check.
 
 | Counts-only target suffix | Source gates | Emitted gates | Standalone IDs | v5a ID margin |
 |---|---:|---:|---:|---:|
-| `miller-loop` | 11,863,235,109 | 12,011,941,834 | 12,011,947,551 | 5,167,921,633 |
-| `final-exponentiation` | 7,142,820,911 | 7,303,436,891 | 7,303,441,465 | 9,876,427,719 |
-| `pairing` | 19,006,056,020 | 19,315,378,725 | 19,315,384,442 | -2,135,515,258 |
-| `g1-subgroup` | 998,379,440 | 1,005,274,424 | 1,005,275,569 | 16,174,593,615 |
-| `g2-subgroup` | 1,247,027,574 | 1,259,719,459 | 1,259,721,747 | 15,920,147,437 |
+| `miller-loop` | 11,863,235,109 | 12,011,941,834 | 12,011,947,551 | 56,707,529,185 |
+| `final-exponentiation` | 7,142,820,911 | 7,303,436,891 | 7,303,441,465 | 61,416,035,271 |
+| `pairing` | 19,006,056,020 | 19,315,378,725 | 19,315,384,442 | 49,404,092,294 |
+| `g1-subgroup` | 998,379,440 | 1,005,274,424 | 1,005,275,569 | 67,714,201,167 |
+| `g2-subgroup` | 1,247,027,574 | 1,259,719,459 | 1,259,721,747 | 67,459,754,989 |
 
 The collector checks that the pairing's source, AND and XOR counts equal
 the sums of the loop and final-exponentiation counts. It also checks the
 key digest and removes the local Fq12 inputs and two shared constants
-when comparing IDs. A negative margin means the current v5a format cannot
-encode the standalone target. Blank maximum fanout, scratch, zero-credit
-and transient cells remain unknown for all five rows.
+when comparing IDs. The margins use the 36-bit v5a layout. Blank maximum
+fanout, scratch, zero-credit and transient cells remain unknown for all five rows.
 
 ### Run identity and calibration
 
-Rust 1.91.0, macOS 26.4.1 arm64, 64 GiB RAM, locked ckt v0.4.0 at
+The original measurements used the older 34-bit v5a layout, Rust 1.91.0,
+macOS 26.4.1 arm64, 64 GiB RAM and ckt v0.4.0 at
 `8d598f2`. The cold BN254 run used a local SSD with 1.33 TiB free.
 The following identities use SHA-256.
 
@@ -144,8 +143,8 @@ difference of 73,250,500 is unresolved. Lowering added 580,997,321 gates.
 The v5a header confirmed 1,312 primary bits (288 message and 1,024 proof),
 the expected memo and 11,828,956,642 emitted gates (2,956,113,401 AND
 and 8,872,843,241 XOR). `CircuitReaderV5a::outputs()` returned one ID,
-11,829,555,363. The 11,829,555,364 allocated IDs leave 5,350,313,820
-free. Replay measured maximum gate fanout 1,170,433, leaving 15,606,782
+11,829,555,363. The 11,829,555,364 allocated IDs left 5,350,313,820
+free in that layout. Replay measured maximum gate fanout 1,170,433, leaving 15,606,782
 credits. Component credits remain unknown.
 
 The v5c header matched the counts and memo. Its `scratch_space` matched
@@ -237,7 +236,7 @@ projected IDs.
 
 | Quantity | Inclusive maximum | 80% warning | Provisional demand and margin |
 |---|---:|---:|---|
-| v5a max ID | 17,179,869,183 | 13,743,895,347 | 27,559,435,649 exceeds by 10,379,566,466 |
+| v5a max ID | 68,719,476,735 | 54,975,581,388 | 27,559,435,649 leaves 41,160,041,086 |
 | v5a gate credits | 16,777,215 | 13,421,772 | A low window bit has an estimated 1,755,648 selector reads, leaving 15,021,567 for that wire. Global maximum unknown. |
 | Component credits | 65,535 | 52,428 | Unknown demand and margin. Measure metadata, root and execution credits separately. |
 | v5c scratch slots | 4,294,967,295 | 3,435,973,836 | Scenario of 6,177,182 + D slots leaves 4,288,790,113 − D. Actual peak unknown. |
@@ -260,14 +259,14 @@ maximum fanout with exact replay on a suitably provisioned host.
 
 | Estimated GiB | Fanout payload | v5a | v5c | Files and cache |
 |---|---:|---:|---:|---:|
-| BN254 from measured counts | 44.07 | 174.89 | 133.58 | 352.53 |
-| BLS at projected counts | 102.67 | 407.46 | 311.21 | 821.33 |
+| BN254 from measured counts | 44.07 | 183.15 | 133.58 | 360.80 |
+| BLS at projected counts | 102.67 | 426.71 | 311.21 | 840.58 |
 
-For W IDs and G emitted gates, budget `4W` bytes of fanout, `109 + 4064 ×
+For W IDs and G emitted gates, budget `4W` bytes of fanout, `109 + 4256 ×
 ceil(G / 256)` bytes for v5a and `262144 × (2 + ceil(G / 21620))` for
 v5c with one output. Disk includes both circuits, the retained fanout cache
-and eight output-cache bytes. BLS sizes extrapolate current packing beyond
-its supported range. A format change requires recalculation.
+and eight output-cache bytes. Both rows use 36-bit packing. The historical
+BN254 file above used 34-bit packing.
 
 The BLS fanout payload exceeds the calibration host's RAM by 38.67 GiB.
 Allow extra generation RAM for vector growth, metadata and buffers. RSS
@@ -276,9 +275,6 @@ conversion the fanout cache stays on disk. At 64 bytes per live entry the
 modeled BLS conversion map takes about 0.37 GiB plus `64 × D` bytes before
 resizing, the free list and I/O buffers. Measure actual stage peaks separately.
 
-The ID warning is already crossed. Circuit owners should measure reductions
-against the roughly 38% cut needed to fit. The pairing alone requires
-19.32 billion emitted gates. In parallel, format owners should cost
-wider IDs across packing, readers and writers. A wider v5a would still
-require separate checks for credits and runner slots. Require measured
-compliance on the actual configuration before writing or converting it.
+Require measured compliance on the actual configuration before writing
+or converting it. The wire-ID check alone cannot establish that gate
+credits, component credits or runner scratch slots fit.

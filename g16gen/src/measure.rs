@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(counter.report(0, &[out])["wire_ids_fit_v5a"], true);
         counter.evaluate_gate(&Gate::nand(FALSE_WIRE, TRUE_WIRE, out));
         let report = counter.report(0, &[out]);
-        assert_eq!(report["max_normalized_id"], 1_u64 << 34);
+        assert_eq!(report["max_normalized_id"], 1_u64 << 36);
         assert_eq!(report["wire_ids_fit_v5a"], false);
         assert_eq!(counter.allocate_wire(0).0 as u64, MAX_WIRE_ID + 2);
     }
