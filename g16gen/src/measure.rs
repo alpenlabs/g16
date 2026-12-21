@@ -4,10 +4,9 @@ use std::{env, error::Error, fs, num::NonZero};
 
 use ckt_fmtv5_types::{GateType as Op, v5::a::MAX_WIRE_ID};
 use g16ckt::{
-    FqWire, Gate, GateType, WireId,
+    Gate, GateType, WireId,
     circuit::{
-        CircuitMode, EncodeInput, FromWires, StreamingMode, TRUE_WIRE,
-        component_meta::ComponentMetaBuilder,
+        CircuitMode, EncodeInput, StreamingMode, TRUE_WIRE, component_meta::ComponentMetaBuilder,
     },
     gadgets::groth16::groth16_verify_compressed_over_raw_public_input,
     storage::Credits,
@@ -17,6 +16,7 @@ use serde_json::{Value, json};
 use crate::circuit_args::CompileTimeData;
 
 mod exact;
+mod fields;
 use exact::Exact;
 
 #[derive(Debug)]
@@ -201,12 +201,6 @@ fn count<I: EncodeInput<Counter>>(
 }
 
 pub fn run(target: &str, exact: bool) -> Result<Value, Box<dyn Error>> {
-    let primitive = target == "bn254-fq-double";
-    let config = if primitive {
-        target.to_owned()
-    } else {
-        fs::read_to_string(target)?
-    };
     let generator = if exact {
         let mut binary = blake3::Hasher::new();
         binary.update_reader(fs::File::open(env::current_exe()?)?)?;
@@ -214,22 +208,20 @@ pub fn run(target: &str, exact: bool) -> Result<Value, Box<dyn Error>> {
     } else {
         None
     };
-    let mut report = if primitive {
-        count(&[false; 254], exact, |ctx, wires| {
-            FqWire::double(ctx, &FqWire::from_wires(wires).unwrap())
-                .0
-                .bits
-        })?
+    let (mut report, name, config) = if let Some(report) = fields::measure(target, exact)? {
+        (report, target, target.to_owned())
     } else {
+        let config = fs::read_to_string(target)?;
         let input = serde_json::from_str::<CompileTimeData>(&config)?.into_compiletime_input();
-        count(&input, exact, |ctx, wires| {
+        let report = count(&input, exact, |ctx, wires| {
             vec![groth16_verify_compressed_over_raw_public_input(ctx, wires)]
-        })?
+        })?;
+        (report, "bn254-verifier", config)
     };
     if let Some(hash) = generator {
         report["generator_blake3"] = json!(hash.to_string());
         report["config_blake3"] = json!(blake3::hash(config.as_bytes()).to_string());
-        report["target"] = json!(if primitive { target } else { "bn254-verifier" });
+        report["target"] = json!(name);
     }
     Ok(report)
 }
@@ -310,6 +302,8 @@ mod tests {
         .unwrap();
         assert_eq!(report["max_fanout"], 2);
         assert_eq!(report["peak_scratch_slots"], 5);
+        assert_eq!(report["zero_credit_outputs"], 2);
+        assert_eq!(report["peak_transient_slots"], 1);
 
         let dir = env::temp_dir().join(format!("g16gen-replay-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
