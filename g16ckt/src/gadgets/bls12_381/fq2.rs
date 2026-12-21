@@ -66,6 +66,29 @@ impl Fq2 {
         NativeFq2::new(Fq::from_montgomery(a.c0), Fq::from_montgomery(a.c1))
     }
 
+    pub(super) fn montgomery_constant(a: NativeFq2) -> Self {
+        Self([Fq::montgomery_constant(a.c0), Fq::montgomery_constant(a.c1)])
+    }
+
+    pub(super) fn equal(circuit: &mut impl CircuitContext, a: &Self, b: &Self) -> WireId {
+        let c0 = Fq::equal(circuit, &a.0[0], &b.0[0]);
+        let c1 = Fq::equal(circuit, &a.0[1], &b.0[1]);
+        let both = circuit.issue_wire();
+        circuit.add_gate(Gate::and(c0, c1, both));
+        both
+    }
+
+    pub(super) fn select(
+        circuit: &mut impl CircuitContext,
+        yes: &Self,
+        no: &Self,
+        condition: WireId,
+    ) -> Self {
+        Self(std::array::from_fn(|i| {
+            Fq::select(circuit, &yes.0[i], &no.0[i], condition)
+        }))
+    }
+
     pub fn add(circuit: &mut impl CircuitContext, a: &Self, b: &Self) -> Self {
         Self(std::array::from_fn(|i| Fq::add(circuit, &a.0[i], &b.0[i])))
     }
