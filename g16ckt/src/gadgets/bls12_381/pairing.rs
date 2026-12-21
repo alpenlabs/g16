@@ -11,6 +11,9 @@ use crate::{
     component,
 };
 
+mod homogeneous;
+pub use homogeneous::G2HomProjective;
+
 /// Three native Fq2 coefficients in arkworks order, before Montgomery encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EllCoeff(pub [NativeFq2; 3]);
