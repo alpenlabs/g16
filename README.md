@@ -2,6 +2,10 @@
 
 This repository represents the **SP1 v6** Groth16 proof verifier as a boolean circuit. A `pipeline` crate drives the end-to-end flow from an SP1 program vkey hash to a v5c boolean circuit ready for downstream use. The v5a/v5c circuit formats are defined in the [alpenlabs/ckt](https://github.com/alpenlabs/ckt) repository.
 
+The CKT revision in `Cargo.lock` uses 36-bit wire IDs for v5a (version `0x07`).
+Regenerate older v5a files and use the same CKT revision for generation,
+validation and preallocation. The v5c format is unchanged.
+
 ## Project Structure
 
 pipeline - End-to-end driver: SP1 program vkey hash → v5c boolean circuit (the entry point)
