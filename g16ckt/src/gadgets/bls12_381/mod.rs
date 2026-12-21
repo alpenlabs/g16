@@ -7,6 +7,7 @@ mod fq6;
 mod fr;
 mod g1;
 mod g2;
+pub mod pairing;
 mod serialize;
 mod subgroup_g1;
 mod subgroup_g2;
