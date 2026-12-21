@@ -1,4 +1,7 @@
-use super::{Fq, Fq6};
+use ark_bls12_381::Fq12Config;
+use ark_ff::Fp12Config;
+
+use super::{Fq, Fq2, Fq6};
 use crate::{
     CircuitContext, Gate, WireId,
     ark::bls12_381::Fq12 as NativeFq12,
@@ -69,6 +72,19 @@ impl Fq12 {
         Self([a0.clone(), Fq6::neg(circuit, a1)])
     }
 
+    /// Apply p^power to the two Fq6 coefficients and scale the w term.
+    pub fn frobenius_montgomery(circuit: &mut impl CircuitContext, a: &Self, power: usize) -> Self {
+        let i = power % Fq12Config::FROBENIUS_COEFF_FP12_C1.len();
+        let [c0, c1] =
+            a.0.each_ref()
+                .map(|c| Fq6::frobenius_montgomery(circuit, c, i));
+        let w = Fq2::as_montgomery(Fq12Config::FROBENIUS_COEFF_FP12_C1[i]);
+        let scaled =
+            c1.0.each_ref()
+                .map(|c| Fq2::mul_by_constant_montgomery(circuit, c, &w));
+        Self([c0, Fq6(scaled)])
+    }
+
     /// Karatsuba product in the quadratic extension, as in ark_ff's QuadExtField.
     pub fn mul_montgomery(circuit: &mut impl CircuitContext, a: &Self, b: &Self) -> Self {
         let [a0, a1] = &a.0;
@@ -101,6 +117,46 @@ impl Fq12 {
             Fq6::sub(circuit, &product, &correction),
             Fq6::double(circuit, &cross),
         ])
+    }
+
+    // Square x + y·s with s² = ξ using two Fq2 products.
+    fn square_pair(circuit: &mut impl CircuitContext, x: &Fq2, y: &Fq2) -> [Fq2; 2] {
+        let xy = Fq2::mul_montgomery(circuit, x, y);
+        let sum = Fq2::add(circuit, x, y);
+        let high = Fq2::mul_by_nonresidue(circuit, y);
+        let weighted = Fq2::add(circuit, x, &high);
+        let product = Fq2::mul_montgomery(circuit, &sum, &weighted);
+        let high_xy = Fq2::mul_by_nonresidue(circuit, &xy);
+        let correction = Fq2::add(circuit, &xy, &high_xy);
+        [
+            Fq2::sub(circuit, &product, &correction),
+            Fq2::double(circuit, &xy),
+        ]
+    }
+
+    /// Granger–Scott squaring as in ark_ff's Fp12::cyclotomic_square_in_place.
+    /// Callers must establish cyclotomic subgroup membership before using this formula.
+    #[component]
+    pub fn cyclotomic_square_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        let [r0, r4, r3] = &a.0[0].0;
+        let [r2, r1, r5] = &a.0[1].0;
+        let [t0, t1] = Self::square_pair(circuit, r0, r1);
+        let [t2, t3] = Self::square_pair(circuit, r2, r3);
+        let [t4, t5] = Self::square_pair(circuit, r4, r5);
+        let high = Fq2::mul_by_nonresidue(circuit, &t5);
+
+        // c0 uses 3t − 2r and c1 uses 3t + 2r in the original wire order.
+        let c0 = [(t0, r0), (t2, r4), (t4, r3)].map(|(t, r)| {
+            let diff = Fq2::sub(circuit, &t, r);
+            let twice = Fq2::double(circuit, &diff);
+            Fq2::add(circuit, &t, &twice)
+        });
+        let c1 = [(high, r2), (t1, r1), (t3, r5)].map(|(t, r)| {
+            let sum = Fq2::add(circuit, &t, r);
+            let twice = Fq2::double(circuit, &sum);
+            Fq2::add(circuit, &t, &twice)
+        });
+        Self([Fq6(c0), Fq6(c1)])
     }
 
     fn checked_denominator(circuit: &mut impl CircuitContext, mut norm: Fq6) -> (Fq6, WireId) {
@@ -141,7 +197,9 @@ impl Fq12 {
 #[cfg(test)]
 mod tests {
     use ark_bls12_381::{Fq as NativeFq, Fq6 as NativeFq6};
-    use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField, UniformRand};
+    use ark_ff::{
+        AdditiveGroup, BigInteger, CyclotomicMultSubgroup, Field, PrimeField, UniformRand,
+    };
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 
@@ -228,6 +286,53 @@ mod tests {
             let mut conjugate = x;
             conjugate.conjugate_in_place();
             assert_montgomery(&result.output_value, &[x, conjugate, x * y, x.square()]);
+        }
+    }
+
+    #[test]
+    fn frobenius_powers_wrap_after_twelve() {
+        let x = NativeFq12::rand(&mut ChaCha20Rng::seed_from_u64(381));
+        let powers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1];
+        let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+            encoded(x),
+            powers.len() * Fq12::N_BITS,
+            |ctx, wires| {
+                let a = Fq12::from_wires(wires).unwrap();
+                powers
+                    .into_iter()
+                    .flat_map(|i| Fq12::frobenius_montgomery(ctx, &a, i).to_wires_vec())
+                    .collect()
+            },
+        );
+        assert_montgomery(&result.output_value, &powers.map(|i| x.frobenius_map(i)));
+    }
+
+    #[test]
+    fn cyclotomic_squares_match_dense_and_native() {
+        let p = BigUint::from(NativeFq::MODULUS);
+        let exponent = (p.pow(6) - 1u8) * (p.pow(2) + 1u8);
+        let order = p.pow(4) - p.pow(2) + 1u8;
+        let mut rng = ChaCha20Rng::seed_from_u64(42);
+        for _ in 0..2 {
+            let x = NativeFq12::rand(&mut rng).pow(exponent.to_u64_digits());
+            assert_ne!(x, NativeFq12::ONE);
+            assert_eq!(x.pow(order.to_u64_digits()), NativeFq12::ONE);
+            assert_eq!(x.cyclotomic_square(), x.square());
+            let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+                encoded(x),
+                32768,
+                |ctx, wires| {
+                    let a = Fq12::from_wires(wires).unwrap();
+                    [
+                        Fq12::cyclotomic_square_montgomery(ctx, &a),
+                        Fq12::square_montgomery(ctx, &a),
+                    ]
+                    .iter()
+                    .flat_map(Fq12::to_wires_vec)
+                    .collect()
+                },
+            );
+            assert_montgomery(&result.output_value, &[x.square(); 2]);
         }
     }
 
