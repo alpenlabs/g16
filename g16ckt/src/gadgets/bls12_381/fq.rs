@@ -174,6 +174,24 @@ impl Fq {
         a * MONTGOMERY.r_inverse
     }
 
+    pub(super) fn montgomery_constant(a: NativeFq) -> Self {
+        let residue = BigUint::from(Self::as_montgomery(a));
+        Self(BigIntWires::new_constant(Self::N_BITS, &residue).unwrap())
+    }
+
+    pub(super) fn equal(circuit: &mut impl CircuitContext, a: &Self, b: &Self) -> WireId {
+        bigint::equal(circuit, &a.0, &b.0)
+    }
+
+    pub(super) fn select(
+        circuit: &mut impl CircuitContext,
+        yes: &Self,
+        no: &Self,
+        condition: WireId,
+    ) -> Self {
+        Self(bigint::select(circuit, &yes.0, &no.0, condition))
+    }
+
     /// Compute x/R mod p for a double-width integer `0 <= x < pR`.
     #[component]
     fn montgomery_reduce(circuit: &mut impl CircuitContext, x: BigIntWires) -> Self {

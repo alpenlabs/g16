@@ -1,6 +1,6 @@
 use super::Fq;
 use crate::{
-    CircuitContext, WireId,
+    CircuitContext, Gate, WireId,
     ark::bls12_381::Fq2 as NativeFq2,
     circuit::{FromWires, WiresArity, WiresObject},
     component,
@@ -109,14 +109,19 @@ impl Fq2 {
         ])
     }
 
+    fn norm_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> Fq {
+        let [a0, a1] = &a.0;
+        let a0_squared = Fq::square_montgomery(circuit, a0);
+        let a1_squared = Fq::square_montgomery(circuit, a1);
+        Fq::add(circuit, &a0_squared, &a1_squared)
+    }
+
     /// Invert a nonzero Montgomery element by dividing its conjugate by its norm.
     /// Callers must establish nonzero separately. There is no validity wire.
     #[component]
     pub fn inverse_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> Self {
         let [a0, a1] = &a.0;
-        let a0_squared = Fq::square_montgomery(circuit, a0);
-        let a1_squared = Fq::square_montgomery(circuit, a1);
-        let norm = Fq::add(circuit, &a0_squared, &a1_squared);
+        let norm = Self::norm_montgomery(circuit, a);
         let scale = Fq::inverse_montgomery(circuit, &norm);
         let neg = Fq::neg(circuit, a1);
         Self([
@@ -132,6 +137,82 @@ impl Fq2 {
         } else {
             Self::conjugate(circuit, a)
         }
+    }
+
+    fn checked_root(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        root: Self,
+        mut valid: WireId,
+    ) -> (Self, WireId) {
+        let square = Self::square_montgomery(circuit, &root);
+        for (actual, expected) in square.0.iter().zip(&a.0) {
+            let matches = Fq::equal(circuit, actual, expected);
+            let ok = circuit.issue_wire();
+            circuit.add_gate(Gate::and(valid, matches, ok));
+            valid = ok;
+        }
+        (root, valid)
+    }
+
+    /// Return a checked Montgomery root for c1 = 0, including zero.
+    /// A nonsquare c0 has a purely imaginary root. Discard the result if the flag is false.
+    pub fn sqrt_c1_zero_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> (Self, WireId) {
+        let c0 = &a.0[0];
+        let (real, real_ok) = Fq::sqrt_montgomery(circuit, c0);
+        let neg = Fq::neg(circuit, c0);
+        let (imag, imag_ok) = Fq::sqrt_montgomery(circuit, &neg);
+        let zero = Fq::montgomery_constant(0u8.into());
+        let root = Self([
+            Fq::select(circuit, &real, &zero, real_ok),
+            Fq::select(circuit, &zero, &imag, real_ok),
+        ]);
+        let valid = circuit.issue_wire();
+        circuit.add_gate(Gate::or(real_ok, imag_ok, valid));
+        Self::checked_root(circuit, a, root, valid)
+    }
+
+    // Both paths execute in a selector. Never invert zero or let a substitute enable acceptance.
+    fn sqrt_denominator(
+        circuit: &mut impl CircuitContext,
+        real: &Fq,
+        c1: &Fq,
+        eligible: WireId,
+    ) -> (Fq, WireId) {
+        let zero = Fq::montgomery_constant(0u8.into());
+        let inactive = Fq::equal(circuit, c1, &zero);
+        let singular = Fq::equal(circuit, real, &zero);
+        let [skip, valid] = std::array::from_fn(|_| circuit.issue_wire());
+        circuit.add_gate(Gate::or(inactive, singular, skip));
+        circuit.add_gate(Gate::nimp(eligible, skip, valid));
+        let one = Fq::montgomery_constant(1u8.into());
+        (Fq::select(circuit, real, &one, valid), valid)
+    }
+
+    /// Return a checked Montgomery root for c1 ≠ 0. The flag is false for real
+    /// inputs or nonsquares. Callers must discard the candidate in either case.
+    pub fn sqrt_general_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> (Self, WireId) {
+        let [c0, c1] = &a.0;
+        let norm = Self::norm_montgomery(circuit, a);
+        let (alpha, norm_ok) = Fq::sqrt_montgomery(circuit, &norm);
+
+        // For (x + yu)² = a, x² is one of (c0 ± sqrt(norm)) / 2.
+        let sum = Fq::add(circuit, c0, &alpha);
+        let plus = Fq::half(circuit, &sum);
+        let minus = Fq::sub(circuit, &plus, &alpha);
+        let (x_plus, plus_ok) = Fq::sqrt_montgomery(circuit, &plus);
+        let (x_minus, minus_ok) = Fq::sqrt_montgomery(circuit, &minus);
+        let x = Fq::select(circuit, &x_plus, &x_minus, plus_ok);
+
+        // Recover y = (c1 / 2) / x only on the eligible path.
+        let [has_root, eligible] = std::array::from_fn(|_| circuit.issue_wire());
+        circuit.add_gate(Gate::or(plus_ok, minus_ok, has_root));
+        circuit.add_gate(Gate::and(norm_ok, has_root, eligible));
+        let (denominator, valid) = Self::sqrt_denominator(circuit, &x, c1, eligible);
+        let inverse = Fq::inverse_montgomery(circuit, &denominator);
+        let half = Fq::half(circuit, c1);
+        let y = Fq::mul_montgomery(circuit, &half, &inverse);
+        Self::checked_root(circuit, a, Self([x, y]), valid)
     }
 }
 
@@ -280,5 +361,114 @@ mod tests {
             &result.output_value,
             &[x.inverse().unwrap(), NativeFq2::ONE],
         );
+    }
+
+    #[test]
+    fn sqrt_denominator_substitutes_one_without_accepting() {
+        for (real, c1, eligible, valid) in [
+            (0u8, 0u8, true, false),
+            (2, 0, true, false),
+            (0, 3, true, false),
+            (2, 3, false, false),
+            (2, 3, true, true),
+        ] {
+            let mut bits = [false; 763];
+            bits[..762].copy_from_slice(&encoded(NativeFq2::new(real.into(), c1.into())));
+            bits[762] = eligible;
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(bits, 4096, |ctx, wires| {
+                    let Fq2([x, c1]) = Fq2::from_wires(&wires[..762]).unwrap();
+                    let (denom, ok) = Fq2::sqrt_denominator(ctx, &x, &c1, wires[762]);
+                    let mut out = denom.to_wires_vec();
+                    out.push(ok);
+                    out
+                });
+            let expected = if valid { real } else { 1 };
+            let (raw, flag) = result.output_value.split_at(381);
+            assert_eq!(raw, Fq::to_bits(Fq::as_montgomery(expected.into())));
+            assert_eq!(flag, [valid]);
+        }
+    }
+
+    #[test]
+    fn sqrt_check_requires_both_coefficients_and_the_path_flag() {
+        let root = NativeFq2::new(3u8.into(), 4u8.into());
+        let x = root.square();
+        for (input, enabled, expected) in [
+            (x, true, true),
+            (x + NativeFq2::ONE, true, false),
+            (x + U, true, false),
+            (x, false, false),
+        ] {
+            let mut bits = [false; 1525];
+            bits[..762].copy_from_slice(&encoded(input));
+            bits[762..1524].copy_from_slice(&encoded(root));
+            bits[1524] = enabled;
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, bool>(bits, 16384, |ctx, wires| {
+                    let value = Fq2::from_wires(&wires[..762]).unwrap();
+                    let root = Fq2::from_wires(&wires[762..1524]).unwrap();
+                    Fq2::checked_root(ctx, &value, root, wires[1524]).1
+                });
+            assert_eq!(result.output_value, expected);
+        }
+    }
+
+    fn check_sqrt(x: NativeFq2, real_path: bool) {
+        let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+            encoded(x),
+            32768,
+            |ctx, wires| {
+                let a = Fq2::from_wires(wires).unwrap();
+                let (root, valid) = if real_path {
+                    Fq2::sqrt_c1_zero_montgomery(ctx, &a)
+                } else {
+                    Fq2::sqrt_general_montgomery(ctx, &a)
+                };
+                let mut out = root.to_wires_vec();
+                out.push(valid);
+                out
+            },
+        );
+        let (bits, flag) = result.output_value.split_at(762);
+        let expected = x.sqrt();
+        let in_domain = real_path == (x.c1 == NativeFq::ZERO);
+        assert_eq!(flag, [in_domain && expected.is_some()]);
+        if flag[0] {
+            let root = Fq2::from_montgomery(Fq2::from_bits(bits).unwrap());
+            let reference = expected.unwrap();
+            assert!(root == reference || root == -reference);
+            assert_eq!(root.square(), x);
+            assert_montgomery(bits, &[root]);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "run the full square-root circuit with --release"
+    )]
+    fn sqrt_c1_zero_checks_real_and_imaginary_roots() {
+        let square = NativeFq2::new(4u8.into(), NativeFq::ZERO);
+        // −4 is a nonsquare in Fq, with roots ±2u in Fq2. U is outside this path.
+        for x in [NativeFq2::ZERO, square, -square, U] {
+            check_sqrt(x, true);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "run the full square-root circuit with --release"
+    )]
+    fn sqrt_general_checks_both_signs_and_rejects_nonsquares() {
+        let a = NativeFq2::new(3u8.into(), 4u8.into());
+        let b = NativeFq2::ONE + U;
+        // The fixed Fq exponent maps the norms of a² and b² to +25 and −2,
+        // respectively, exercising opposite choices of the real part.
+        assert!(b.sqrt().is_none());
+        for x in [a.square(), b.square(), b, NativeFq2::ZERO] {
+            check_sqrt(x, false);
+        }
     }
 }
