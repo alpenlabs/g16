@@ -1,3 +1,5 @@
+use ark_ff::Zero;
+
 use super::Fq;
 use crate::{
     CircuitContext, Gate, WireId,
@@ -112,6 +114,27 @@ impl Fq2 {
         let a_sum = Fq::add(circuit, a0, a1);
         let b_sum = Fq::add(circuit, b0, b1);
         let product = Fq::mul_montgomery(circuit, &a_sum, &b_sum);
+        let diagonal = Fq::add(circuit, &a0b0, &a1b1);
+        Self([
+            Fq::sub(circuit, &a0b0, &a1b1),
+            Fq::sub(circuit, &product, &diagonal),
+        ])
+    }
+
+    /// Both the wires and the host constant are in circuit Montgomery form.
+    pub(super) fn mul_by_constant_montgomery(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        b: &NativeFq2,
+    ) -> Self {
+        let [a0, a1] = &a.0;
+        let a0b0 = Fq::mul_by_constant_montgomery(circuit, a0, &b.c0);
+        if b.c1.is_zero() {
+            return Self([a0b0, Fq::mul_by_constant_montgomery(circuit, a1, &b.c0)]);
+        }
+        let a1b1 = Fq::mul_by_constant_montgomery(circuit, a1, &b.c1);
+        let sum = Fq::add(circuit, a0, a1);
+        let product = Fq::mul_by_constant_montgomery(circuit, &sum, &(b.c0 + b.c1));
         let diagonal = Fq::add(circuit, &a0b0, &a1b1);
         Self([
             Fq::sub(circuit, &a0b0, &a1b1),

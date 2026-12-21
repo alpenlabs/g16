@@ -1,3 +1,6 @@
+use ark_bls12_381::Fq6Config;
+use ark_ff::Fp6Config;
+
 use super::Fq2;
 use crate::{
     CircuitContext, WireId,
@@ -104,6 +107,21 @@ impl Fq6 {
     pub fn mul_by_nonresidue(circuit: &mut impl CircuitContext, a: &Self) -> Self {
         let [a0, a1, a2] = &a.0;
         Self([Fq2::mul_by_nonresidue(circuit, a2), a0.clone(), a1.clone()])
+    }
+
+    /// Apply p^power to each coefficient, then scale v and v² using the arkworks table.
+    pub fn frobenius_montgomery(circuit: &mut impl CircuitContext, a: &Self, power: usize) -> Self {
+        let i = power % Fq6Config::FROBENIUS_COEFF_FP6_C1.len();
+        let [c0, c1, c2] =
+            a.0.each_ref()
+                .map(|c| Fq2::frobenius_montgomery(circuit, c, i));
+        let v = Fq2::as_montgomery(Fq6Config::FROBENIUS_COEFF_FP6_C1[i]);
+        let v2 = Fq2::as_montgomery(Fq6Config::FROBENIUS_COEFF_FP6_C2[i]);
+        Self([
+            c0,
+            Fq2::mul_by_constant_montgomery(circuit, &c1, &v),
+            Fq2::mul_by_constant_montgomery(circuit, &c2, &v2),
+        ])
     }
 
     // Evaluate a(t) at 1, −1 and 2. The values at zero and infinity are a0 and a2.
@@ -313,6 +331,24 @@ mod tests {
                 &[x, x + y, x - y, -x, x * v, x * y, x.square()],
             );
         }
+    }
+
+    #[test]
+    fn frobenius_powers_wrap_after_six() {
+        let x = NativeFq6::rand(&mut ChaCha20Rng::seed_from_u64(381));
+        let powers = [0, 1, 2, 3, 4, 5, 6, 7, 1];
+        let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+            encoded(x),
+            32768,
+            |ctx, wires| {
+                let a = Fq6::from_wires(wires).unwrap();
+                powers
+                    .into_iter()
+                    .flat_map(|i| Fq6::frobenius_montgomery(ctx, &a, i).to_wires_vec())
+                    .collect()
+            },
+        );
+        assert_montgomery(&result.output_value, &powers.map(|i| x.frobenius_map(i)));
     }
 
     #[test]
