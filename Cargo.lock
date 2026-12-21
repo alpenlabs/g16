@@ -1063,6 +1063,7 @@ dependencies = [
  "ahash",
  "ark-bn254",
  "ark-groth16",
+ "blake3",
  "ckt-fmtv5-types",
  "ckt-lvl",
  "cynosure",

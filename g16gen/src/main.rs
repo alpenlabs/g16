@@ -5,6 +5,7 @@ use tracing::info;
 
 mod cache;
 mod circuit_args;
+mod measure;
 mod modes;
 mod passes;
 
@@ -19,11 +20,30 @@ use crate::circuit_args::{CompileTimeData, RunTimeData};
 enum Command {
     Generate { conf: PathBuf },
     WriteInputBits { conf: PathBuf },
+    Measure { target: String, exact: bool },
     Help,
 }
 
 fn parse_args() -> Command {
     let mut args: Vec<String> = std::env::args().collect();
+
+    if args.get(1).is_some_and(|cmd| cmd == "measure") {
+        if let [_, _, flag, target] = args.as_slice()
+            && matches!(flag.as_str(), "--counts-only" | "--exact")
+        {
+            let target = target.trim();
+            if !target.is_empty() && !target.starts_with('-') {
+                return Command::Measure {
+                    target: target.to_owned(),
+                    exact: flag == "--exact",
+                };
+            }
+        }
+        eprintln!(
+            "Usage: g16gen measure <--counts-only|--exact> <bn254-fq-double|compile_time.json>"
+        );
+        std::process::exit(2);
+    }
 
     if args.len() != 3 {
         eprintln!("Unexpected count of arguments; Expected in the form g16gen <COMMAND> [OPTIONS]");
@@ -63,6 +83,12 @@ fn print_help() {
         "    write-input-bits path_to_run_time_config       Extract boolean input bits for a specific Groth16 proof"
     );
     println!("                           (outputs bits to inputs.txt)");
+    println!(
+        "    measure --counts-only <bn254-fq-double|compile_time.json>    Count gates and IDs without writing a circuit"
+    );
+    println!(
+        "    measure --exact <bn254-fq-double|compile_time.json>          Replay fanout and scratch use (4 bytes per ID)"
+    );
     println!("    help                   Print this help message");
     println!();
     println!("EXAMPLES:");
@@ -123,9 +149,10 @@ async fn run_write_input_bits(conf: PathBuf) {
 
 #[monoio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
-
     let command = parse_args();
+    if !matches!(command, Command::Measure { .. }) {
+        tracing_subscriber::fmt::init();
+    }
 
     match command {
         Command::Generate { conf } => {
@@ -136,6 +163,13 @@ async fn main() {
             info!("Running write-input-bits command config on path {:?}", conf);
             run_write_input_bits(conf).await;
         }
+        Command::Measure { target, exact } => match measure::run(&target, exact) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("Cannot measure {target}: {error}");
+                std::process::exit(1);
+            }
+        },
         Command::Help => {
             print_help();
         }
