@@ -25,6 +25,10 @@ pub use math::*;
 
 // All ark-* related items live under this module for clarity
 pub mod ark {
+    pub mod bls12_381 {
+        pub use ark_bls12_381::{Bls12_381, Fq, Fr};
+    }
+
     // Field traits and RNG utilities
     // Curve types and configs used by examples
     pub use ark_bn254::{Bn254, Fq, Fq2, Fq12, Fr, G1Projective, G2Affine, G2Projective, g1, g2};
