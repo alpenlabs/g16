@@ -4,7 +4,7 @@ use ark_ff::Fp6Config;
 use super::Fq2;
 use crate::{
     CircuitContext, WireId,
-    ark::bls12_381::Fq6 as NativeFq6,
+    ark::bls12_381::{Fq2 as NativeFq2, Fq6 as NativeFq6},
     circuit::{FromWires, WiresArity, WiresObject},
     component,
 };
@@ -107,6 +107,61 @@ impl Fq6 {
     pub fn mul_by_nonresidue(circuit: &mut impl CircuitContext, a: &Self) -> Self {
         let [a0, a1, a2] = &a.0;
         Self([Fq2::mul_by_nonresidue(circuit, a2), a0.clone(), a1.clone()])
+    }
+
+    /// Multiply by c1·v in Montgomery form.
+    pub fn mul_by_1_montgomery(circuit: &mut impl CircuitContext, a: &Self, c1: &Fq2) -> Self {
+        let scaled = Self(a.0.each_ref().map(|c| Fq2::mul_montgomery(circuit, c, c1)));
+        Self::mul_by_nonresidue(circuit, &scaled)
+    }
+
+    /// Multiply by c0 + c1·v in Montgomery form using five Fq2 products.
+    pub fn mul_by_01_montgomery(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        c0: &Fq2,
+        c1: &Fq2,
+    ) -> Self {
+        let a0c0 = Fq2::mul_montgomery(circuit, &a.0[0], c0);
+        let a2c0 = Fq2::mul_montgomery(circuit, &a.0[2], c0);
+        let sum = Fq2::add(circuit, c0, c1);
+        Self::finish_mul_by_01(circuit, a, c1, &sum, &a0c0, &a2c0)
+    }
+
+    /// As in [`Self::mul_by_01_montgomery`], with a host c0 encoded by [`Fq2::as_montgomery`].
+    pub fn mul_by_01_constant0_montgomery(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        c0: &NativeFq2,
+        c1: &Fq2,
+    ) -> Self {
+        let a0c0 = Fq2::mul_by_constant_montgomery(circuit, &a.0[0], c0);
+        let a2c0 = Fq2::mul_by_constant_montgomery(circuit, &a.0[2], c0);
+        let sum = Fq2::add_constant(circuit, c1, c0);
+        Self::finish_mul_by_01(circuit, a, c1, &sum, &a0c0, &a2c0)
+    }
+
+    fn finish_mul_by_01(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        c1: &Fq2,
+        c0_plus_c1: &Fq2,
+        a0c0: &Fq2,
+        a2c0: &Fq2,
+    ) -> Self {
+        let [a0, a1, a2] = &a.0;
+        let a1c1 = Fq2::mul_montgomery(circuit, a1, c1);
+        let a2c1 = Fq2::mul_montgomery(circuit, a2, c1);
+        let high = Fq2::mul_by_nonresidue(circuit, &a2c1);
+        // Recover a0·c1 + a1·c0 from (a0 + a1)(c0 + c1).
+        let sum = Fq2::add(circuit, a0, a1);
+        let product = Fq2::mul_montgomery(circuit, &sum, c0_plus_c1);
+        let diagonal = Fq2::add(circuit, a0c0, &a1c1);
+        Self([
+            Fq2::add(circuit, a0c0, &high),
+            Fq2::sub(circuit, &product, &diagonal),
+            Fq2::add(circuit, a2c0, &a1c1),
+        ])
     }
 
     /// Apply p^power to each coefficient, then scale v and v² using the arkworks table.
@@ -330,6 +385,41 @@ mod tests {
                 &result.output_value,
                 &[x, x + y, x - y, -x, x * v, x * y, x.square()],
             );
+        }
+    }
+
+    #[test]
+    fn sparse_products_match_dense() {
+        let mut rng = ChaCha20Rng::seed_from_u64(381);
+        let x = NativeFq6::rand(&mut rng);
+        let (zero, one) = (NativeFq2::ZERO, NativeFq2::ONE);
+        for (c0, c1) in [
+            (zero, one),
+            (one, zero),
+            (NativeFq2::rand(&mut rng), NativeFq2::rand(&mut rng)),
+        ] {
+            let y = NativeFq6::new(c0, c1, zero);
+            let constant = Fq2::as_montgomery(c0);
+            let mut input = [false; 4572];
+            input[..2286].copy_from_slice(&encoded(x));
+            input[2286..].copy_from_slice(&encoded(y));
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 32768, |ctx, wires| {
+                    let a = Fq6::from_wires(&wires[..2286]).unwrap();
+                    let b = Fq6::from_wires(&wires[2286..]).unwrap();
+                    let [b0, b1, _] = &b.0;
+                    [
+                        Fq6::mul_by_1_montgomery(ctx, &a, b1),
+                        Fq6::mul_by_01_montgomery(ctx, &a, b0, b1),
+                        Fq6::mul_by_01_constant0_montgomery(ctx, &a, &constant, b1),
+                        Fq6::mul_montgomery(ctx, &a, &b),
+                    ]
+                    .iter()
+                    .flat_map(Fq6::to_wires_vec)
+                    .collect()
+                });
+            let slot1 = NativeFq6::new(zero, c1, zero);
+            assert_montgomery(&result.output_value, &[x * slot1, x * y, x * y, x * y]);
         }
     }
 
