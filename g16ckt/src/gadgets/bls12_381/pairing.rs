@@ -1,4 +1,4 @@
-//! BLS12-381 M-twist lines and the signed three-pair Miller loop.
+//! BLS12-381 M-twist lines, the signed three-pair Miller loop and final exponentiation.
 
 use ark_bls12_381::{Config, Fq2 as NativeFq2, G2Affine};
 use ark_ec::bls12::{Bls12Config, G2Prepared};
@@ -11,7 +11,9 @@ use crate::{
     component,
 };
 
+mod final_exponentiation;
 mod homogeneous;
+pub use final_exponentiation::final_exponentiation_montgomery;
 pub use homogeneous::G2HomProjective;
 
 /// Three native Fq2 coefficients in arkworks order, before Montgomery encoding.
@@ -139,7 +141,10 @@ pub fn multi_miller_loop_montgomery<C: CircuitContext>(
 #[cfg(test)]
 mod tests {
     use ark_bls12_381::{Bls12_381, Fq6 as NativeFq6, Fq12 as NativeFq12, G1Affine};
-    use ark_ec::{AffineRepr, pairing::Pairing};
+    use ark_ec::{
+        AffineRepr,
+        pairing::{MillerLoopOutput, Pairing},
+    };
     use ark_ff::UniformRand;
     use ark_groth16::{VerifyingKey, prepare_verifying_key};
     use ark_serialize::CanonicalDeserialize;
@@ -226,11 +231,15 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "run the three-pair Miller loop with --release"]
-    fn signed_multi_miller_loop_matches_arkworks() {
+    fn fixture_key() -> VerifyingKey<Bls12_381> {
         let key = include_bytes!("../../../../g16fixtures/fixtures/measurement.vk");
-        let vk = VerifyingKey::<Bls12_381>::deserialize_compressed(key.as_slice()).unwrap();
+        VerifyingKey::deserialize_compressed(key.as_slice()).unwrap()
+    }
+
+    #[test]
+    #[ignore = "run the three-pair Miller loop and final exponentiation with --release"]
+    fn signed_multi_miller_loop_matches_arkworks() {
+        let vk = fixture_key();
         let pvk = prepare_verifying_key(&vk);
         let gamma = ell_coeffs(-vk.gamma_g2).unwrap();
         let delta = ell_coeffs(-vk.delta_g2).unwrap();
@@ -267,12 +276,53 @@ mod tests {
                     G1Projective::from_wires(points.next().unwrap()).unwrap()
                 });
                 let b = G2Projective::from_wires(g2).unwrap();
-                multi_miller_loop_montgomery(ctx, &a, &b, &prepared, &gamma, &c, &delta)
-                    .to_wires_vec()
+                let raw = multi_miller_loop_montgomery(ctx, &a, &b, &prepared, &gamma, &c, &delta);
+                let (pairing, valid) = final_exponentiation_montgomery(ctx, &raw);
+                let mut output = raw.to_wires_vec();
+                output.extend(pairing.to_wires_vec());
+                output.push(valid);
+                output
             });
+        let (valid, values) = result.output_value.split_last().unwrap();
+        assert!(*valid);
+        let (raw, pairing) = values.split_at(Fq12::N_BITS);
+        assert_eq!(Fq12::from_bits(raw), Some(Fq12::as_montgomery(expected)));
+        let product = Bls12_381::multi_pairing([a, prepared, c], [b, -vk.gamma_g2, -vk.delta_g2]);
         assert_eq!(
-            Fq12::from_bits(&result.output_value),
-            Some(Fq12::as_montgomery(expected))
+            Fq12::from_bits(pairing),
+            Some(Fq12::as_montgomery(product.0))
         );
+    }
+
+    #[test]
+    #[ignore = "run final exponentiation with --release"]
+    fn final_exponentiation_matches_arkworks() {
+        let vk = fixture_key();
+        let alpha_beta = Bls12_381::multi_miller_loop([vk.alpha_g1], [vk.beta_g2]);
+        let target = prepare_verifying_key(&vk).alpha_g1_beta_g2;
+        let sample = NativeFq12::rand(&mut ChaCha20Rng::seed_from_u64(12));
+        for f in [NativeFq12::ZERO, sample, alpha_beta.0] {
+            let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+                Fq12::to_bits(Fq12::as_montgomery(f)),
+                65536,
+                |ctx, wires| {
+                    let f = Fq12::from_wires(wires).unwrap();
+                    let (out, valid) = final_exponentiation_montgomery(ctx, &f);
+                    let mut output = out.to_wires_vec();
+                    output.push(valid);
+                    output
+                },
+            );
+            let (valid, raw) = result.output_value.split_last().unwrap();
+            assert_eq!(*valid, f != NativeFq12::ZERO);
+            let expected = Bls12_381::final_exponentiation(MillerLoopOutput(f));
+            assert_eq!(*valid, expected.is_some());
+            if let Some(value) = expected {
+                assert_eq!(Fq12::from_bits(raw), Some(Fq12::as_montgomery(value.0)));
+                if f == alpha_beta.0 {
+                    assert_eq!(value.0, target);
+                }
+            }
+        }
     }
 }
