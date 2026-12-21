@@ -1,4 +1,4 @@
-//! Base fields, the BLS tower and the three-pair Miller loop. Primary inputs specify the wire shape.
+//! Field, subgroup and pairing measurements. Primary inputs specify the wire shape.
 
 use std::error::Error;
 
@@ -68,7 +68,12 @@ fn fixture_key() -> Result<VerifyingKey<Bls12_381>, Box<dyn Error>> {
     Ok(VerifyingKey::deserialize_compressed(KEY.as_slice())?)
 }
 
-fn miller_loop(exact: bool) -> Report {
+// The safe selector reads the nonzero flag, so only the value is terminal.
+fn final_exponentiation(ctx: &mut StreamingMode<Counter>, f: &Fq12) -> Fq12 {
+    pairing::final_exponentiation_montgomery(ctx, f).0
+}
+
+fn pairing_product(target: &str, exact: bool) -> Report {
     let vk = fixture_key()?;
     let gamma = pairing::ell_coeffs(-vk.gamma_g2).ok_or("missing −γ lines")?;
     let delta = pairing::ell_coeffs(-vk.delta_g2).ok_or("missing −δ lines")?;
@@ -82,8 +87,13 @@ fn miller_loop(exact: bool) -> Report {
             let [a, prepared, c] =
                 std::array::from_fn(|_| G1Projective::from_wires(points.next().unwrap()).unwrap());
             let b = G2Projective::from_wires(g2).unwrap();
-            pairing::multi_miller_loop_montgomery(ctx, &a, &b, &prepared, &gamma, &c, &delta)
-                .to_wires_vec()
+            let raw =
+                pairing::multi_miller_loop_montgomery(ctx, &a, &b, &prepared, &gamma, &c, &delta);
+            if target == "bls12-381-pairing" {
+                final_exponentiation(ctx, &raw).to_wires_vec()
+            } else {
+                raw.to_wires_vec()
+            }
         },
     )?;
     report["key_source_blake3"] = json!(blake3::hash(KEY).to_string());
@@ -132,7 +142,18 @@ fn line_product(target: &str, exact: bool) -> Report {
 
 pub(super) fn measure(target: &str, exact: bool) -> Result<Option<Value>, Box<dyn Error>> {
     let report = match target {
-        "bls12-381-miller-loop" => miller_loop(exact),
+        "bls12-381-g1-subgroup" => unary::<{ G1Projective::ARITY }, _, _>(
+            exact,
+            G1Projective::is_in_correct_subgroup_assuming_on_curve,
+        ),
+        "bls12-381-g2-subgroup" => unary::<{ G2Projective::ARITY }, _, _>(
+            exact,
+            G2Projective::is_in_correct_subgroup_assuming_on_curve,
+        ),
+        "bls12-381-final-exponentiation" => {
+            unary::<{ Fq12::ARITY }, _, _>(exact, final_exponentiation)
+        }
+        "bls12-381-miller-loop" | "bls12-381-pairing" => pairing_product(target, exact),
         "bn254-fq-double" => unary::<BN, _, _>(exact, Bn::double),
         "bls12-381-fq-double" => unary::<BLS, _, _>(exact, Bls::double),
         "bn254-fq-add" => binary::<{ 2 * BN }, _>(exact, Bn::add),
