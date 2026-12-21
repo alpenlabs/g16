@@ -61,12 +61,13 @@ impl FromWires for Fq {
 impl Fq {
     pub const N_BITS: usize = NativeFq::MODULUS_BIT_SIZE as usize;
 
-    /// Encode the canonical integer in little-endian bit order.
+    /// Encode a native field element as canonical little-endian bits on the host.
     pub fn to_bits(value: NativeFq) -> [bool; Self::N_BITS] {
         let integer = value.into_bigint();
         std::array::from_fn(|i| integer.get_bit(i))
     }
 
+    /// Decode little-endian bits into a native field element on the host.
     /// Reject the wrong width and integers at or above the modulus.
     pub fn from_bits(bits: &[bool]) -> Option<NativeFq> {
         if bits.len() != Self::N_BITS {
@@ -212,6 +213,35 @@ impl Fq {
     /// Square a Montgomery residue and retain one factor of R.
     pub fn square_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> Self {
         Self::mul_montgomery(circuit, a, a)
+    }
+
+    fn sqrt_exponent() -> BigUint {
+        (BigUint::from(NativeFq::MODULUS) + 1u8) >> 2
+    }
+
+    #[component]
+    fn sqrt_candidate_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        // Since p = 3 mod 4, a^((p+1)/4) is a root whenever a is a square.
+        // Start with the leading one of the fixed exponent.
+        let exponent = Self::sqrt_exponent();
+        let mut root = a.clone();
+        for i in (0..exponent.bits() - 1).rev() {
+            root = Self::square_montgomery(circuit, &root);
+            if exponent.bit(i) {
+                root = Self::mul_montgomery(circuit, &root, a);
+            }
+        }
+        root
+    }
+
+    /// Return a Montgomery root candidate and a wire indicating whether its
+    /// square equals the canonical Montgomery input. Zero is valid. Callers
+    /// must discard the candidate when the wire is false.
+    pub fn sqrt_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> (Self, WireId) {
+        let root = Self::sqrt_candidate_montgomery(circuit, a);
+        let square = Self::square_montgomery(circuit, &root);
+        let valid = bigint::equal(circuit, &square.0, &a.0);
+        (root, valid)
     }
 
     /// Compute ab/R mod p. For a Montgomery product, encode b with [`Self::as_montgomery`].
@@ -498,5 +528,52 @@ mod tests {
             },
         );
         assert_outputs(&result.output_value, &constants.map(|c| x * c));
+    }
+
+    fn sqrt_inputs() -> [NativeFq; 5] {
+        let dense =
+            NativeFq::from((BigUint::from(1u8) << 380usize) + BigUint::from_bytes_le(&[0x5a; 47]))
+                .square();
+        assert!(dense.into_bigint().get_bit(380));
+        assert!(Fq::as_montgomery(dense).into_bigint().get_bit(380));
+        // Negating a nonzero square gives a nonresidue because p = 3 mod 4.
+        [NativeFq::ZERO, NativeFq::ONE, dense, -NativeFq::ONE, -dense]
+    }
+
+    #[test]
+    fn sqrt_exponent_is_exact() {
+        let exponent = Fq::sqrt_exponent();
+        assert_eq!(&exponent * 4u8, BigUint::from(NativeFq::MODULUS) + 1u8);
+        for x in sqrt_inputs() {
+            let candidate = x.pow(exponent.to_u64_digits());
+            assert_eq!(candidate.square() == x, x.sqrt().is_some());
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "run the full square-root circuit with --release"
+    )]
+    fn streaming_square_roots_check_validity_in_montgomery_form() {
+        for x in sqrt_inputs() {
+            let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+                Fq::to_bits(Fq::as_montgomery(x)),
+                16384,
+                |ctx, wires| {
+                    let a = Fq::from_wires(wires).unwrap();
+                    let (root, valid) = Fq::sqrt_montgomery(ctx, &a);
+                    let mut output = root.to_wires_vec();
+                    output.push(valid);
+                    output
+                },
+            );
+            let (bits, flag) = result.output_value.split_at(Fq::N_BITS);
+            assert_eq!(flag, &[x.sqrt().is_some()]);
+            if flag[0] {
+                let root = Fq::from_montgomery(Fq::from_bits(bits).unwrap());
+                assert_eq!(root.square(), x);
+            }
+        }
     }
 }

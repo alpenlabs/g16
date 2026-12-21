@@ -9,6 +9,7 @@ use crate::{
 };
 
 // Every register has the field width, including the integer counters.
+// k starts at one and increments at most once per step, so k <= 1 + 2 * Fq::N_BITS.
 #[derive(Clone)]
 struct Registers<const N: usize>([BigIntWires; N]);
 
@@ -181,11 +182,13 @@ fn divide_exponent_chunk(
 
 #[cfg(test)]
 mod tests {
-    use ark_ff::AdditiveGroup;
+    use ark_ff::{AdditiveGroup, BigInteger, PrimeField, UniformRand};
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
 
     use super::*;
     use crate::{
-        circuit::{CircuitBuilder, StreamingMode},
+        circuit::CircuitBuilder,
         gadgets::bls12_381::fq::{NativeFq, tests::assert_outputs},
     };
 
@@ -200,7 +203,44 @@ mod tests {
     }
 
     #[test]
-    fn streaming_inverses_reuse_full_and_tail_templates() {
+    fn short_chunks_match_fresh_execution_after_full_chunks() {
+        // Initial GCD state for p - 32. Use (s, u) = (2, 16) for both corrections
+        // so all four steps of each full chunk are active.
+        let one = NativeFq::ONE;
+        let state = [
+            NativeFq::from(16u8),
+            -NativeFq::from(32u8),
+            one,
+            one + one,
+            one,
+        ]
+        .map(Fq::to_bits);
+        let input: [bool; 5 * Fq::N_BITS] =
+            std::array::from_fn(|i| state[i / Fq::N_BITS][i % Fq::N_BITS]);
+        let run = |warm: bool| {
+            CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 16_384, |ctx, wires| {
+                let gcd = Registers::<5>::from_wires(wires).unwrap();
+                let [u, _, _, s, _] = &gcd.0;
+                let pair = Registers([s.clone(), u.clone()]);
+                if warm {
+                    inverse_chunk(ctx, gcd.clone(), 4);
+                    divide_even_chunk(ctx, pair.clone(), 4);
+                    divide_exponent_chunk(ctx, pair.clone(), 4);
+                }
+                [
+                    inverse_chunk(ctx, gcd, 2).to_wires_vec(),
+                    divide_even_chunk(ctx, pair.clone(), 1).to_wires_vec(),
+                    divide_exponent_chunk(ctx, pair, 2).to_wires_vec(),
+                ]
+                .concat()
+            })
+            .output_value
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn streaming_inverses_match_arkworks_and_preserve_zero() {
         let high = NativeFq::from(BigUint::from(1u8) << 380usize);
         let dense = high + NativeFq::from(BigUint::from_bytes_le(&[0xa5; 47]));
         let zero = NativeFq::ZERO;
@@ -214,24 +254,6 @@ mod tests {
                     .chunks_exact(Fq::N_BITS)
                     .map(|w| Fq::from_wires(w).unwrap());
                 let first = Fq::inverse(ctx, &parts.next().unwrap());
-                if let StreamingMode::ExecutionPass(exec) = ctx {
-                    let module = module_path!().strip_suffix("::tests").unwrap();
-                    for (name, count, tail) in [
-                        ("inverse_chunk", 5, 2),
-                        ("divide_even_chunk", 2, 1),
-                        ("divide_exponent_chunk", 2, 2),
-                    ] {
-                        let arity = count * Fq::N_BITS;
-                        for steps in [4usize, tail] {
-                            let bytes = steps.to_le_bytes();
-                            let key = crate::component_key!(
-                                &format!("{module}::{name}"), steps = &bytes[..] ;
-                                arity, arity
-                            );
-                            assert!(exec.templates.get(&key).is_some(), "{name}({steps})");
-                        }
-                    }
-                }
                 let repeated = Fq::inverse(ctx, &parts.next().unwrap());
                 let encoded = Fq::inverse_montgomery(ctx, &parts.next().unwrap());
                 let recovered = Fq::inverse_montgomery(ctx, &encoded);
@@ -257,5 +279,36 @@ mod tests {
                 zero,
             ],
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "run the full inversion batch with --release"
+    )]
+    fn streaming_inverses_cover_one_and_full_width_inputs() {
+        let mut rng = ChaCha20Rng::seed_from_u64(42);
+        let samples = std::iter::repeat_with(|| NativeFq::rand(&mut rng))
+            .filter(|x| x.into_bigint().get_bit(380))
+            .take(8);
+        let r = NativeFq::from(BigUint::from(1u8) << Fq::N_BITS);
+        // Standard one starts at v = 1. Montgomery -1 takes 758 active GCD steps.
+        for x in [NativeFq::ONE, -NativeFq::ONE].into_iter().chain(samples) {
+            let mut input = [false; 2 * Fq::N_BITS];
+            input[..Fq::N_BITS].copy_from_slice(&Fq::to_bits(x));
+            input[Fq::N_BITS..].copy_from_slice(&Fq::to_bits(x * r));
+            let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+                input,
+                32_768,
+                |ctx, wires| {
+                    let (standard, encoded) = wires.split_at(Fq::N_BITS);
+                    let inverse = Fq::inverse(ctx, &Fq::from_wires(standard).unwrap());
+                    let mont = Fq::inverse_montgomery(ctx, &Fq::from_wires(encoded).unwrap());
+                    [inverse.to_wires_vec(), mont.to_wires_vec()].concat()
+                },
+            );
+            let inverse = x.inverse().unwrap();
+            assert_outputs(&result.output_value, &[inverse, inverse * r]);
+        }
     }
 }
