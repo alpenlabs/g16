@@ -9,6 +9,8 @@ use crate::{
     component,
 };
 
+mod msm;
+
 /// BLS12-381 G1 Jacobian coordinates in X, Y, Z order. Each coordinate
 /// must be a canonical Montgomery residue. Wire construction checks width only.
 #[derive(Clone, Debug)]
@@ -223,12 +225,15 @@ impl G1Projective {
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::Fq as NativeFq;
+    use ark_bls12_381::{Fq as NativeFq, Fr as NativeFr};
     use ark_ec::{CurveGroup, PrimeGroup};
     use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField};
 
     use super::*;
-    use crate::{circuit::CircuitBuilder, gadgets::bigint::BigUint};
+    use crate::{
+        circuit::CircuitBuilder,
+        gadgets::{bigint::BigUint, bls12_381::Fr},
+    };
 
     #[test]
     fn exact_width_and_coordinate_order() {
@@ -389,6 +394,96 @@ mod tests {
         let (cancelled, sum) = result.output_value.split_at(1143);
         assert_coordinates(cancelled, NativeG1::ZERO);
         assert_coordinates(sum, q);
+    }
+
+    #[test]
+    fn empty_msm_and_zero_bases_retain_the_bias() {
+        let bias = rescaled();
+        let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+            Fr::to_bits(-NativeFr::ONE),
+            4096,
+            |ctx, wires| {
+                let scalar = Fr::from_wires(wires).unwrap();
+                let msm = G1Projective::msm_with_constant_bases_montgomery;
+                let empty = msm(ctx, &[], &[], &bias);
+                let skipped = msm(ctx, &[scalar], &[NativeG1::ZERO], &bias);
+                let identity = msm(ctx, &[], &[], &NativeG1::ZERO);
+                [empty, skipped, identity]
+                    .iter()
+                    .flat_map(G1Projective::to_wires_vec)
+                    .collect()
+            },
+        );
+        let expected = [bias, bias, NativeG1::ZERO];
+        assert_eq!(result.output_value.len(), 3 * 1143);
+        for (bits, expected) in result.output_value.chunks_exact(1143).zip(expected) {
+            assert_coordinates(bits, expected);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "one base per scalar required")]
+    fn msm_rejects_a_missing_scalar() {
+        CircuitBuilder::streaming_execute::<_, _, Vec<bool>>([], 1, |ctx, _| {
+            G1Projective::msm_with_constant_bases_montgomery(
+                ctx,
+                &[],
+                &[NativeG1::generator()],
+                &NativeG1::ZERO,
+            )
+            .to_wires_vec()
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "run the full fixed-base MSM with --release"
+    )]
+    fn streaming_msm_handles_the_short_window_and_exceptional_sums() {
+        let p = NativeG1::generator();
+        let q = p.double();
+        // The two high scalars have complementary final windows, 00011 and 11100.
+        let values = [
+            NativeFr::ZERO,
+            NativeFr::ONE,
+            NativeFr::from((BigUint::from(3u8) << 250usize) + 1u8),
+            -NativeFr::ONE,
+        ];
+        let mut input = [false; 4 * 255];
+        for (chunk, value) in input.chunks_exact_mut(255).zip(values) {
+            chunk.copy_from_slice(&Fr::to_bits(value));
+        }
+        let result =
+            CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 65536, |ctx, wires| {
+                let [zero, one, high, max] = std::array::from_fn(|i| {
+                    Fr::from_wires(&wires[i * 255..(i + 1) * 255]).unwrap()
+                });
+                let msm = G1Projective::msm_with_constant_bases_montgomery;
+                let unchanged = msm(ctx, &[zero], &[p], &q);
+                let cancelled = msm(ctx, std::slice::from_ref(&max), &[q], &q);
+                // Starting from p, double to q, cancel with −q, then resume with a high scalar.
+                let resumed = msm(ctx, &[one, max, high], &[p, q, p], &p);
+                [unchanged, cancelled, resumed]
+                    .iter()
+                    .flat_map(G1Projective::to_wires_vec)
+                    .collect()
+            });
+        let [zero, one, high, max] = values;
+        assert_eq!(result.output_value.len(), 3 * 1143);
+        let (unchanged, rest) = result.output_value.split_at(1143);
+        let (cancelled, resumed) = rest.split_at(1143);
+        assert_coordinates(unchanged, q + p * zero);
+        assert_coordinates(cancelled, q + q * max);
+
+        // Scalar multiplication may choose a different Jacobian scale.
+        let [x, y, z] = std::array::from_fn(|i| {
+            let raw = Fq::from_bits(&resumed[i * 381..(i + 1) * 381]).unwrap();
+            Fq::from_montgomery(raw)
+        });
+        let actual = NativeG1::new_unchecked(x, y, z);
+        let expected = p + p * one + q * max + p * high;
+        assert_eq!(actual.into_affine(), expected.into_affine());
     }
 
     #[test]
