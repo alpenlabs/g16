@@ -2,12 +2,12 @@ use std::{env, fs, process::Command};
 
 use serde_json::{Value, json};
 
-fn measure_without_writing_files(flag: &str) -> Value {
+fn measure_without_writing_files(flag: &str, target: &str) -> Value {
     let dir = env::temp_dir().join(format!("g16gen-counts-{}", rand::random::<u64>()));
     fs::create_dir(&dir).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_g16gen"))
         .current_dir(&dir)
-        .args(["measure", flag, "bn254-fq-double"])
+        .args(["measure", flag, target])
         .env("RUST_LOG", "info")
         .output()
         .unwrap();
@@ -20,7 +20,7 @@ fn measure_without_writing_files(flag: &str) -> Value {
 
 #[test]
 fn counts_bn254_doubling_without_writing_files() {
-    let report = measure_without_writing_files("--counts-only");
+    let report = measure_without_writing_files("--counts-only", "bn254-fq-double");
     assert_eq!(
         report,
         json!({
@@ -42,7 +42,7 @@ fn counts_bn254_doubling_without_writing_files() {
 
 #[test]
 fn exact_bn254_doubling_identifies_config_and_build() {
-    let report = measure_without_writing_files("--exact");
+    let report = measure_without_writing_files("--exact", "bn254-fq-double");
     let mut hash = blake3::Hasher::new();
     hash.update_reader(fs::File::open(env!("CARGO_BIN_EXE_g16gen")).unwrap())
         .unwrap();
@@ -57,6 +57,68 @@ fn exact_bn254_doubling_identifies_config_and_build() {
     assert_eq!(report["fanout_fits_v5a"], true);
     assert_eq!(report["scratch_fits_runner"], true);
     assert_eq!(report.get("max_component_credits"), Some(&Value::Null));
+}
+
+#[test]
+fn bls_doubling_keeps_input_and_output_widths() {
+    let target = "bls12-381-fq-double";
+    let counts = measure_without_writing_files("--counts-only", target);
+    let exact = measure_without_writing_files("--exact", target);
+    assert_eq!(exact["target"], target);
+    assert_eq!(exact["primary_inputs"], 381);
+    assert_eq!(exact["output_ids"].as_array().unwrap().len(), 381);
+    assert_eq!(exact["zero_credit_outputs"], 382);
+    assert_eq!(exact["peak_transient_slots"], 384);
+    for (key, value) in counts.as_object().unwrap() {
+        if !value.is_null() {
+            assert_eq!(&exact[key], value, "{key}");
+        }
+    }
+}
+
+#[test]
+fn line_products_use_the_recorded_fixture() {
+    let key = include_bytes!("../../g16fixtures/fixtures/measurement.vk");
+    let gamma = measure_without_writing_files("--counts-only", "bls12-381-fq-mul-gamma");
+    let delta = measure_without_writing_files("--counts-only", "bls12-381-fq-mul-delta");
+    assert_eq!(gamma["key_source_blake3"], blake3::hash(key).to_string());
+    assert_eq!(gamma["key_source_blake3"], delta["key_source_blake3"]);
+    assert_ne!(gamma["source_gates"], delta["source_gates"]);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "run full streaming inversions in release")]
+fn inverse_counts_match_streaming_execution() {
+    use g16ckt::{
+        FqWire as Bn,
+        ark::{self, Field},
+        circuit::{CircuitBuilder, FromWires, WiresObject},
+        gadgets::bls12_381::Fq as Bls,
+    };
+
+    let x = ark::Fq::from(7u8);
+    let input: [bool; 254] = Bn::to_bits(Bn::as_montgomery(x)).try_into().unwrap();
+    let out = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 65_536, |ctx, bits| {
+        Bn::inverse_montgomery(ctx, &Bn::from_wires(bits).unwrap()).to_wires_vec()
+    });
+    let report = measure_without_writing_files("--counts-only", "bn254-fq-inverse");
+    assert_eq!(report["source_gates"], out.gate_count.total_gate_count());
+    assert_eq!(
+        out.output_value,
+        Bn::to_bits(Bn::as_montgomery(x.inverse().unwrap()))
+    );
+
+    let x = ark::bls12_381::Fq::from(7u8);
+    let input = Bls::to_bits(Bls::as_montgomery(x));
+    let out = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 65_536, |ctx, bits| {
+        Bls::inverse_montgomery(ctx, &Bls::from_wires(bits).unwrap()).to_wires_vec()
+    });
+    let report = measure_without_writing_files("--counts-only", "bls12-381-fq-inverse");
+    assert_eq!(report["source_gates"], out.gate_count.total_gate_count());
+    assert_eq!(
+        out.output_value,
+        Bls::to_bits(Bls::as_montgomery(x.inverse().unwrap()))
+    );
 }
 
 #[test]

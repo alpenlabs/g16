@@ -39,9 +39,7 @@ fn parse_args() -> Command {
                 };
             }
         }
-        eprintln!(
-            "Usage: g16gen measure <--counts-only|--exact> <bn254-fq-double|compile_time.json>"
-        );
+        eprintln!("Usage: g16gen measure <--counts-only|--exact> <primitive|compile_time.json>");
         std::process::exit(2);
     }
 
@@ -84,14 +82,16 @@ fn print_help() {
     );
     println!("                           (outputs bits to inputs.txt)");
     println!(
-        "    measure --counts-only <bn254-fq-double|compile_time.json>    Count gates and IDs without writing a circuit"
+        "    measure --counts-only <primitive|compile_time.json>    Count gates and IDs without writing a circuit"
     );
     println!(
-        "    measure --exact <bn254-fq-double|compile_time.json>          Replay fanout and scratch use (4 bytes per ID)"
+        "    measure --exact <primitive|compile_time.json>          Replay fanout and scratch use (4 bytes per ID)"
     );
     println!("    help                   Print this help message");
     println!();
     println!("EXAMPLES:");
+    println!("    g16gen measure --exact bn254-fq-double");
+    println!("    g16gen measure --counts-only bls12-381-fq-mul");
     println!(
         "    g16gen generate example_config/compile_time.json             # Generate verifier circuit sp1 groth16 verifier"
     );

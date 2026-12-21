@@ -25,6 +25,8 @@ pub(super) struct Exact {
     max_fanout: u32,
     live: u64,
     peak: u64,
+    zero_credit_outputs: u64,
+    peak_transient: u64,
 }
 
 impl Exact {
@@ -99,6 +101,12 @@ impl Exact {
                 // Even a dead result takes a slot. No later read will release it.
                 self.live = self.live.checked_add(1).expect("scratch slot overflow");
                 self.peak = self.peak.max(self.live);
+                // At production a zero credit means this slot will never be released.
+                if self.fanout[out.0] == 0 {
+                    self.zero_credit_outputs += 1;
+                }
+                let transient = self.live - self.pinned as u64 - self.zero_credit_outputs;
+                self.peak_transient = self.peak_transient.max(transient);
             }
         }
     }
@@ -107,6 +115,8 @@ impl Exact {
         assert_eq!(self.remaining_reads, 0, "unmatched fanout reads");
         report["max_fanout"] = json!(self.max_fanout);
         report["peak_scratch_slots"] = json!(self.peak);
+        report["zero_credit_outputs"] = json!(self.zero_credit_outputs);
+        report["peak_transient_slots"] = json!(self.peak_transient);
         report["fanout_fits_v5a"] = json!(self.max_fanout <= MAX_CREDITS);
         report["scratch_fits_runner"] = json!(self.peak <= u64::from(u32::MAX));
         report["limits"] = json!({

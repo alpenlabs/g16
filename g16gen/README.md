@@ -34,10 +34,11 @@ g16gen/
 
 ### `measure --counts-only`
 
-Run the small BN254 field-doubling baseline or count the verifier for a compile-time configuration. The verifier still traverses the full circuit and can take a long time.
+Count a base-field primitive or the BN254 verifier for a compile-time configuration. The verifier still traverses the full circuit and can take a long time.
 
 ```bash
 g16gen measure --counts-only bn254-fq-double
+g16gen measure --counts-only bls12-381-fq-mul
 g16gen measure --counts-only example_config/compile_time.json
 ```
 
@@ -51,7 +52,9 @@ g16gen measure --exact bn254-fq-double
 
 The same targets accept `--exact`. Run `--counts-only` first and check `estimated_fanout_bytes`. Exact mode traverses the circuit three times and needs a single fanout vector of that size, plus working memory. The example verifier needs over 44 GiB for the vector alone.
 
-The JSON adds maximum gate fanout, peak scratch slots and fit checks for v5a credits and the runner's slot count. Component credits are a separate check and remain unknown (`null`). `generator_blake3` identifies the executable. `config_blake3` hashes the exact compile-time file bytes or the literal target name `bn254-fq-double`.
+The JSON adds maximum gate fanout, peak scratch slots and fit checks for v5a credits and the runner's slot count. Component credits are a separate check and remain unknown (`null`). `generator_blake3` identifies the executable. `config_blake3` hashes the exact compile-time file bytes or the literal primitive name. Constant products also report `key_source_blake3`.
+
+Use `bn254-fq-` or `bls12-381-fq-` with `add`, `sub`, `double`, `neg`, `half`, `div6`, `mul`, `square`, `inverse`, `sqrt`, `mul-gamma` or `mul-delta`. See the [measurements and capacity estimate](measurements/README.md) for operation definitions, replay memory and instructions to reproduce the CSV.
 
 ### `generate [path_to_config_file]`
 
@@ -153,4 +156,4 @@ The file format is designed for efficient evaluation in garbled circuit protocol
 - All inputs use the BN254 elliptic curve (254-bit prime field) and its associated scalar field Fr
 - Compressed points use a standard compression format which is gnark's compression format
 - The circuit encodes all arithmetic in binary (bit-level) representation
-- Typical circuit size: ~11.17 billion gates for a single SP1 Groth16 verification (exact target in `.scripts/gates_monitor.py`)
+- `.scripts/gates_monitor.py` uses a historical progress target of 11.17 billion source gates. See the [current BN254 source and emitted gate counts](measurements/README.md#run-identity-and-calibration).
