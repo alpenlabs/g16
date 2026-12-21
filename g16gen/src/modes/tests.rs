@@ -30,9 +30,11 @@ fn double_fq<M: CircuitMode<WireValue = bool>>(mode: M) -> (M, Vec<WireId>) {
 
 #[monoio::test]
 async fn bn254_doubling_gate_trace() {
+    let measured = crate::measure::run("bn254-fq-double", true).unwrap();
     let (mut counter, outputs) = double_fq(FanoutCounter::new(FQ_BITS));
     let credits = counter.finish();
     assert_eq!(credits.len(), 4_317);
+    assert_eq!(measured["max_fanout"], *credits.iter().max().unwrap());
     let mut wires = vec![false; credits.len()];
 
     let dir = env::temp_dir().join(format!("g16gen-double-{}", rand::random::<u64>()));
@@ -51,6 +53,7 @@ async fn bn254_doubling_gate_trace() {
     assert!(verify_v5a_checksum(&path).await.unwrap());
     let mut reader = CircuitReaderV5a::open(&path).unwrap();
     let header = reader.header();
+    assert_eq!(measured["output_ids"], serde_json::json!(reader.outputs()));
 
     // A high input exercises modular reduction. Evaluate the actual AND/XOR trace.
     let x = -Fq::from(42u64);
@@ -72,6 +75,13 @@ async fn bn254_doubling_gate_trace() {
         .map(|&id| wires[id as usize])
         .collect();
     drop(reader);
+    let converted = dir.join("double.v5c");
+    ckt_lvl::prealloc::prealloc(path.to_str().unwrap(), converted.to_str().unwrap()).await;
+    let scratch = ckt_fmtv5_types::v5::c::ReaderV5c::open(converted)
+        .unwrap()
+        .header()
+        .scratch_space;
+    assert_eq!(measured["peak_scratch_slots"], scratch);
     fs::remove_dir_all(dir).unwrap();
 
     assert_eq!(translated, outputs);

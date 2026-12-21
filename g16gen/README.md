@@ -6,10 +6,9 @@ A tool for generating boolean circuits that encode a Groth16 proof verifier, and
 
 `g16gen` generates a **boolean circuit** that encodes the logic of a **Groth16 proof verifier**. The circuit consists of boolean gates (AND, XOR, NOT) that implement all operations needed to verify a Groth16 proof: field arithmetic, elliptic curve operations, and pairing computations over the BN254 curve.
 
-The tool supports two main operations:
-
 1. **Circuit Generation**: Creates a complete boolean gate-level circuit file (`.ckt`) encoding a Groth16 proof verifier, with optimized wire ordering based on usage credits
 2. **Input Bits Extraction**: Extracts the boolean input bits that encode a specific Groth16 proof (proof points A, B, C) and its public inputs
+3. **Measurement** reports circuit size and optionally replays fanout to predict scratch space. Both modes bypass caches and write no circuit.
 
 ## Project Structure
 
@@ -18,6 +17,8 @@ g16gen/
 ├── example_config           # Example config file that holds params to create and run ckt
 ├── src/
 │   ├── main.rs              # CLI entry point and command handling
+│   ├── measure.rs           # Count gates and normalized wire IDs
+│   ├── measure/exact.rs     # Replay fanout and measure peak scratch slots
 │   ├── cache.rs             # Credits and output wires caching
 │   ├── circuit_args.rs      # Arguments to compile and run circuit
 │   ├── modes/               # Circuit evaluation modes
@@ -30,6 +31,27 @@ g16gen/
 ```
 
 ## Commands
+
+### `measure --counts-only`
+
+Run the small BN254 field-doubling baseline or count the verifier for a compile-time configuration. The verifier still traverses the full circuit and can take a long time.
+
+```bash
+g16gen measure --counts-only bn254-fq-double
+g16gen measure --counts-only example_config/compile_time.json
+```
+
+The JSON report distinguishes source gates, emitted AND/XOR gates and allocated wire IDs. The estimated fanout size is four bytes per ID. The v5a fit check covers wire IDs only. Maximum fanout and peak scratch slots remain unknown (`null`).
+
+### `measure --exact`
+
+```bash
+g16gen measure --exact bn254-fq-double
+```
+
+The same targets accept `--exact`. Run `--counts-only` first and check `estimated_fanout_bytes`. Exact mode traverses the circuit three times and needs a single fanout vector of that size, plus working memory. The example verifier needs over 44 GiB for the vector alone.
+
+The JSON adds maximum gate fanout, peak scratch slots and fit checks for v5a credits and the runner's slot count. Component credits are a separate check and remain unknown (`null`). `generator_blake3` identifies the executable. `config_blake3` hashes the exact compile-time file bytes or the literal target name `bn254-fq-double`.
 
 ### `generate [path_to_config_file]`
 
