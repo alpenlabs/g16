@@ -37,3 +37,13 @@ jobs:
 
       - name: Run tests
         run: cargo test $CARGOFLAGS
+
+      - name: Run the composed BLS12-381 field test
+        if: github.ref == 'refs/heads/integration/bls12-381'
+        shell: bash
+        run: |
+          test_name=gadgets::bls12_381::fq::tests::composed_field_operations_in_one_stream
+          cargo test --locked --release -p g16ckt --lib --all-features -- \
+            --ignored --exact "$test_name" --test-threads=1 --color never \
+            | tee "$RUNNER_TEMP/bls-field.log"
+          grep -Fx "test $test_name ... ok" "$RUNNER_TEMP/bls-field.log"

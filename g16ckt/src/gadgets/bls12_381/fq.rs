@@ -263,6 +263,10 @@ impl Fq {
 
 #[cfg(test)]
 mod tests {
+    use ark_ff::UniformRand;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
     use super::*;
     use crate::circuit::CircuitBuilder;
 
@@ -408,8 +412,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn montgomery_constants_match_integer_arithmetic() {
+    fn checked_montgomery_radix() -> NativeFq {
         let p = BigUint::parse_bytes(
             b"1a0111ea397fe69a4b1ba7b6434bacd7\
               64774b84f38512bf6730d2a0f6b0f624\
@@ -422,6 +425,12 @@ mod tests {
         assert_eq!(BigUint::from(MONTGOMERY.r), &r % &p);
         assert_eq!(BigUint::from(MONTGOMERY.r_inverse), r.modinv(&p).unwrap());
         assert_eq!(MONTGOMERY.p_inverse, p.modinv(&r).unwrap());
+        NativeFq::from(r)
+    }
+
+    #[test]
+    fn montgomery_constants_match_integer_arithmetic() {
+        checked_montgomery_radix();
     }
 
     #[test]
@@ -575,5 +584,115 @@ mod tests {
                 assert_eq!(root.square(), x);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "run the composed field circuit explicitly in release mode"]
+    fn composed_field_operations_in_one_stream() {
+        let r = checked_montgomery_radix();
+        let mut rng = ChaCha20Rng::seed_from_u64(42);
+        let mut sample = |square| {
+            std::iter::repeat_with(|| NativeFq::rand(&mut rng))
+                .find(|x| x.into_bigint().get_bit(380) && x.sqrt().is_some() == square)
+                .unwrap()
+        };
+        let (a, b) = (sample(true), sample(false));
+        let values = [NativeFq::ZERO, NativeFq::ONE, -NativeFq::ONE, a, b];
+        let constants = [a, b, a, b, a];
+        let bits = values.map(Fq::to_bits);
+        let input: [bool; 5 * Fq::N_BITS] =
+            std::array::from_fn(|i| bits[i / Fq::N_BITS][i % Fq::N_BITS]);
+
+        let result =
+            CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 65_536, |ctx, wires| {
+                let mut outputs = Vec::new();
+                for (bits, c) in wires.chunks_exact(Fq::N_BITS).zip(constants) {
+                    let x = Fq::from_wires(bits).unwrap();
+                    let twice = Fq::double(ctx, &x);
+                    let shifted = Fq::add_constant(ctx, &twice, &c);
+                    let difference = Fq::sub(ctx, &x, &shifted);
+                    let term = Fq::neg(ctx, &difference);
+                    let sum = Fq::add(ctx, &twice, &term);
+                    let half = Fq::half(ctx, &sum);
+                    let sixth = Fq::div6(ctx, &half);
+                    let factor = Fq::to_montgomery_wires(ctx, &term);
+                    let quotient = Fq::to_montgomery_wires(ctx, &sixth);
+                    let product = Fq::mul_montgomery(ctx, &factor, &quotient);
+                    let square = Fq::square_montgomery(ctx, &product);
+                    // The unencoded constant removes the remaining factor of R.
+                    let scaled = Fq::mul_by_constant_montgomery(ctx, &square, &c);
+                    let inverse = Fq::inverse(ctx, &term);
+                    let inverse_mont = Fq::inverse_montgomery(ctx, &factor);
+                    let recovered = Fq::mul_montgomery(ctx, &product, &inverse_mont);
+                    let decoded = Fq::from_montgomery_wires(ctx, &recovered);
+                    let encoded = Fq::to_montgomery_wires(ctx, &x);
+                    let (root, valid) = Fq::sqrt_montgomery(ctx, &encoded);
+                    for value in [
+                        twice,
+                        shifted,
+                        difference,
+                        term,
+                        sum,
+                        half,
+                        sixth,
+                        factor,
+                        quotient,
+                        product,
+                        square,
+                        scaled,
+                        inverse,
+                        inverse_mont,
+                        recovered,
+                        decoded,
+                        encoded,
+                        root,
+                    ] {
+                        outputs.extend(value.to_wires_vec());
+                    }
+                    outputs.push(valid);
+                }
+                outputs
+            });
+
+        let mut remaining = result.output_value.as_slice();
+        for (x, c) in values.into_iter().zip(constants) {
+            let twice = x + x;
+            let term = x + c;
+            let inverse = term.inverse().expect("all five x + c values are nonzero");
+            let sum = twice + term;
+            let half = sum / NativeFq::from(2u8);
+            let sixth = half / NativeFq::from(6u8);
+            let product = term * sixth;
+            let expected = [
+                twice,
+                twice + c,
+                -term,
+                term,
+                sum,
+                half,
+                sixth,
+                term * r,
+                sixth * r,
+                product * r,
+                product.square() * r,
+                product.square() * c,
+                inverse,
+                inverse * r,
+                sixth * r,
+                sixth,
+                x * r,
+            ];
+            let (actual, rest) = remaining.split_at(expected.len() * Fq::N_BITS);
+            assert_outputs(actual, &expected);
+            let (root, rest) = rest.split_at(Fq::N_BITS);
+            let (&valid, rest) = rest.split_first().unwrap();
+            assert_eq!(valid, x.sqrt().is_some());
+            if valid {
+                let root = NativeFq::from_bigint(BigInteger::from_bits_le(root)).unwrap();
+                assert_eq!(root.square(), x * r.square());
+            }
+            remaining = rest;
+        }
+        assert!(remaining.is_empty());
     }
 }
