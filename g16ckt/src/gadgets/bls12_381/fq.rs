@@ -1,8 +1,10 @@
+use std::sync::LazyLock;
+
 use ark_bls12_381::Fq as NativeFq;
-use ark_ff::{AdditiveGroup, BigInteger, PrimeField};
+use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField};
 
 use crate::{
-    CircuitContext, Gate, WireId,
+    CircuitContext, Gate, WireId, calculate_montgomery_constants,
     circuit::{FALSE_WIRE, FromWires, WiresArity, WiresObject},
     component,
     gadgets::{
@@ -15,6 +17,24 @@ use crate::{
 /// Constructing wires checks their count only. Arithmetic assumes a canonical input.
 #[derive(Clone, Debug)]
 pub struct Fq(BigIntWires);
+
+struct MontgomeryConstants {
+    r: NativeFq,
+    r_inverse: NativeFq,
+    p_inverse: BigUint,
+}
+
+// The circuit radix is fixed by the wire width, independently of arkworks' limb count.
+static MONTGOMERY: LazyLock<MontgomeryConstants> = LazyLock::new(|| {
+    let r = BigUint::from(1u8) << Fq::N_BITS;
+    let (r_inverse, p_inverse) =
+        calculate_montgomery_constants(BigUint::from(NativeFq::MODULUS), r.clone());
+    MontgomeryConstants {
+        r: NativeFq::from(r),
+        r_inverse: NativeFq::from(r_inverse),
+        p_inverse,
+    }
+});
 
 impl WiresArity for Fq {
     const ARITY: usize = Self::N_BITS;
@@ -140,12 +160,77 @@ impl Fq {
         let result = bigint::select(circuit, &rem_one, &quotient, low);
         Self(bigint::select(circuit, &rem_two, &result, high))
     }
+
+    /// Encode a native value as the circuit residue aR mod p, where R = 2^381.
+    pub fn as_montgomery(a: NativeFq) -> NativeFq {
+        a * MONTGOMERY.r
+    }
+
+    /// Decode a circuit Montgomery residue on the host.
+    pub fn from_montgomery(a: NativeFq) -> NativeFq {
+        a * MONTGOMERY.r_inverse
+    }
+
+    /// Compute x/R mod p for a double-width integer `0 <= x < pR`.
+    #[component]
+    fn montgomery_reduce(circuit: &mut impl CircuitContext, x: BigIntWires) -> Self {
+        assert_eq!(x.len(), 2 * Self::N_BITS);
+        let (low, high) = x.split_at(Self::N_BITS);
+        let q = bigint::mul_by_constant_modulo_power_two(
+            circuit,
+            &low,
+            &MONTGOMERY.p_inverse,
+            Self::N_BITS,
+        );
+        let qp = bigint::mul_by_constant(circuit, &q, &BigUint::from(NativeFq::MODULUS));
+        // qp and x have identical low halves. Both are below pR, so their high
+        // halves are canonical and field subtraction handles any borrow.
+        let (_, qp_high) = qp.split_at(Self::N_BITS);
+        Self::sub(circuit, &Self(high), &Self(qp_high))
+    }
+
+    /// Encode standard wires by multiplying by R² and reducing once.
+    pub fn to_montgomery_wires(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        Self::mul_by_constant_montgomery(circuit, a, &MONTGOMERY.r.square())
+    }
+
+    /// Decode Montgomery wires to a standard canonical integer.
+    pub fn from_montgomery_wires(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        let mut x = a.0.clone();
+        x.bits.resize(2 * Self::N_BITS, FALSE_WIRE);
+        Self::montgomery_reduce(circuit, x)
+    }
+
+    /// Multiply two Montgomery residues and retain one factor of R.
+    pub fn mul_montgomery(circuit: &mut impl CircuitContext, a: &Self, b: &Self) -> Self {
+        let product = bigint::mul(circuit, &a.0, &b.0);
+        Self::montgomery_reduce(circuit, product)
+    }
+
+    /// Square a Montgomery residue and retain one factor of R.
+    pub fn square_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        Self::mul_montgomery(circuit, a, a)
+    }
+
+    /// Compute ab/R mod p. For a Montgomery product, encode b with [`Self::as_montgomery`].
+    pub fn mul_by_constant_montgomery(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        b: &NativeFq,
+    ) -> Self {
+        if *b == NativeFq::ZERO {
+            return Self(BigIntWires::new(|| FALSE_WIRE, Self::N_BITS));
+        }
+        if *b == MONTGOMERY.r {
+            return a.clone();
+        }
+        let product = bigint::mul_by_constant(circuit, &a.0, &BigUint::from(*b));
+        Self::montgomery_reduce(circuit, product)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use ark_ff::Field;
-
     use super::*;
     use crate::circuit::CircuitBuilder;
 
@@ -289,5 +374,127 @@ mod tests {
                 &[x / NativeFq::from(2u8), x / six, x / six / six],
             );
         }
+    }
+
+    #[test]
+    fn montgomery_constants_match_integer_arithmetic() {
+        let p = BigUint::parse_bytes(
+            b"1a0111ea397fe69a4b1ba7b6434bacd7\
+              64774b84f38512bf6730d2a0f6b0f624\
+              1eabfffeb153ffffb9feffffffffaaab",
+            16,
+        )
+        .unwrap();
+        let r = BigUint::from(1u8) << 381usize;
+        assert_eq!(BigUint::from(NativeFq::MODULUS), p);
+        assert_eq!(BigUint::from(MONTGOMERY.r), &r % &p);
+        assert_eq!(BigUint::from(MONTGOMERY.r_inverse), r.modinv(&p).unwrap());
+        assert_eq!(MONTGOMERY.p_inverse, p.modinv(&r).unwrap());
+    }
+
+    #[test]
+    fn montgomery_conversion_matches_the_circuit_radix() {
+        let r = NativeFq::from(BigUint::from(1u8) << 381usize);
+        for x in [NativeFq::ZERO, NativeFq::ONE, -NativeFq::ONE] {
+            let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+                Fq::to_bits(x),
+                16384,
+                |ctx, wires| {
+                    let a = Fq::from_wires(wires).unwrap();
+                    let encoded = Fq::to_montgomery_wires(ctx, &a);
+                    let decoded = Fq::from_montgomery_wires(ctx, &encoded);
+                    [encoded, decoded]
+                        .iter()
+                        .flat_map(Fq::to_wires_vec)
+                        .collect()
+                },
+            );
+            assert_outputs(&result.output_value, &[x * r, x]);
+            assert_eq!(Fq::as_montgomery(x), x * r);
+            assert_eq!(Fq::from_montgomery(x * r), x);
+        }
+    }
+
+    #[test]
+    fn montgomery_reduction_handles_borrow_and_upper_bound() {
+        let p = BigUint::from(NativeFq::MODULUS);
+        let r = BigUint::from(1u8) << 381usize;
+        let r_inverse = r.modinv(&p).unwrap();
+        for x in [BigUint::from(1u8), p.clone(), &p * &r - 1u8] {
+            let bits: [bool; 2 * Fq::N_BITS] = std::array::from_fn(|i| x.bit(i as u64));
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(bits, 16384, |ctx, wires| {
+                    Fq::montgomery_reduce(ctx, BigIntWires::from_bits(*wires)).to_wires_vec()
+                });
+            assert_outputs(&result.output_value, &[NativeFq::from(x * &r_inverse % &p)]);
+        }
+    }
+
+    #[test]
+    fn montgomery_products_cover_the_odd_width_split() {
+        let r_inverse = NativeFq::from(BigUint::from(1u8) << 381usize)
+            .inverse()
+            .unwrap();
+        let dense = |byte| {
+            NativeFq::from((BigUint::from(1u8) << 380usize) + BigUint::from_bytes_le(&[byte; 47]))
+        };
+        // Choose the encoded operands directly to exercise the highest product bits.
+        for (x, y) in [
+            (NativeFq::ZERO, NativeFq::ONE),
+            (NativeFq::ONE, NativeFq::ONE),
+            (-NativeFq::ONE, -NativeFq::ONE),
+            (dense(0xa5), dense(0x5a)),
+        ] {
+            let mut input = [false; 2 * Fq::N_BITS];
+            input[..Fq::N_BITS].copy_from_slice(&Fq::to_bits(x));
+            input[Fq::N_BITS..].copy_from_slice(&Fq::to_bits(y));
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 16384, |ctx, wires| {
+                    let (left, right) = wires.split_at(Fq::N_BITS);
+                    let a = Fq::from_wires(left).unwrap();
+                    let b = Fq::from_wires(right).unwrap();
+                    let product = Fq::mul_montgomery(ctx, &a, &b);
+                    let square = Fq::square_montgomery(ctx, &a);
+                    let decoded = Fq::from_montgomery_wires(ctx, &product);
+                    [product, square, decoded]
+                        .iter()
+                        .flat_map(Fq::to_wires_vec)
+                        .collect()
+                });
+            assert_outputs(
+                &result.output_value,
+                &[
+                    x * y * r_inverse,
+                    x.square() * r_inverse,
+                    (x * r_inverse) * (y * r_inverse),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn montgomery_products_distinguish_constants_in_one_stream() {
+        let x = NativeFq::from(7u8);
+        let max = -NativeFq::ONE;
+        let constants = [
+            NativeFq::ZERO,
+            Fq::as_montgomery(NativeFq::ONE),
+            NativeFq::ONE,
+            max,
+            max - NativeFq::ONE,
+            max,
+        ];
+        let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+            Fq::to_bits(Fq::as_montgomery(x)),
+            16384,
+            |ctx, wires| {
+                let a = Fq::from_wires(wires).unwrap();
+                constants
+                    .iter()
+                    .flat_map(|c| Fq::mul_by_constant_montgomery(ctx, &a, c).to_wires_vec())
+                    .collect()
+            },
+        );
+        assert_outputs(&result.output_value, &constants.map(|c| x * c));
     }
 }
