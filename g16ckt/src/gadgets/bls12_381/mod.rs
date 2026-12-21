@@ -7,6 +7,7 @@ mod fq6;
 mod fr;
 mod g1;
 mod g2;
+mod serialize;
 
 pub use fq::Fq;
 pub use fq2::Fq2;
@@ -15,3 +16,4 @@ pub use fq12::Fq12;
 pub use fr::Fr;
 pub use g1::G1Projective;
 pub use g2::G2Projective;
+pub use serialize::{DecompressedG1Wires, ProofEncoding};
