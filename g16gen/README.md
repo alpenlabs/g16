@@ -34,7 +34,7 @@ g16gen/
 
 ### `measure --counts-only`
 
-Count a base-field primitive or the BN254 verifier for a compile-time configuration. The verifier still traverses the full circuit and can take a long time.
+Count a field primitive or the BN254 verifier for a compile-time configuration. The verifier still traverses the full circuit and can take a long time.
 
 ```bash
 g16gen measure --counts-only bn254-fq-double
@@ -48,13 +48,16 @@ The JSON report distinguishes source gates, emitted AND/XOR gates and allocated 
 
 ```bash
 g16gen measure --exact bn254-fq-double
+g16gen measure --exact bls12-381-fq12-mul-by-014-gamma
 ```
 
 The same targets accept `--exact`. Run `--counts-only` first and check `estimated_fanout_bytes`. Exact mode traverses the circuit three times and needs a single fanout vector of that size, plus working memory. The example verifier needs over 44 GiB for the vector alone.
 
 The JSON adds maximum gate fanout, peak scratch slots and fit checks for v5a credits and the runner's slot count. Component credits are a separate check and remain unknown (`null`). `generator_blake3` identifies the executable. `config_blake3` hashes the exact compile-time file bytes or the literal primitive name. Constant products also report `key_source_blake3`.
 
-Use `bn254-fq-` or `bls12-381-fq-` with `add`, `sub`, `double`, `neg`, `half`, `div6`, `mul`, `square`, `inverse`, `sqrt`, `mul-gamma` or `mul-delta`. See the [measurements and capacity estimate](measurements/README.md) for operation definitions, replay memory and instructions to reproduce the CSV.
+Use `bn254-fq-` or `bls12-381-fq-` with `add`, `sub`, `double`, `neg`, `half`, `div6`, `mul`, `square`, `inverse`, `sqrt`, `mul-gamma` or `mul-delta`.
+
+Use `bls12-381-fq12-` with `mul`, `square`, `cyclotomic-square`, `inverse`, `conjugate`, `frobenius-1`, `frobenius-2`, `mul-by-014`, `mul-by-014-gamma` or `mul-by-014-delta`. See the [measurements and capacity estimate](measurements/README.md) for operation definitions, replay memory and instructions to reproduce the CSV.
 
 ### `generate [path_to_config_file]`
 

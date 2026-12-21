@@ -1,13 +1,19 @@
-//! Matched base-field measurements. The public inputs specify widths, not witnesses.
+//! Base fields and the BLS tower. Primary inputs specify the wire shape.
 
 use std::error::Error;
 
 use ark_groth16::{VerifyingKey, prepare_verifying_key};
 use g16ckt::{
     FqWire as Bn,
-    ark::{ark_serialize::CanonicalDeserialize, bls12_381::Bls12_381},
+    ark::{
+        ark_serialize::CanonicalDeserialize,
+        bls12_381::{Bls12_381, Fq2 as NativeFq2},
+    },
     circuit::{FromWires, StreamingMode, WiresArity, WiresObject},
-    gadgets::{bigint, bls12_381::Fq as Bls},
+    gadgets::{
+        bigint,
+        bls12_381::{Fq as Bls, Fq2, Fq12},
+    },
 };
 use serde_json::{Value, json};
 
@@ -36,8 +42,25 @@ fn binary<const N: usize, F: FromWires>(
     })
 }
 
-// Sample the real part of the first line's c1, which multiplies the G1 x-coordinate
-// for either twist. Each measurement uses just one Montgomery-encoded constant.
+// The accumulator comes first, then the variable Fq2 coefficients in slot order.
+fn sparse_line<const N: usize>(exact: bool, fixed_c0: Option<NativeFq2>) -> Report {
+    count(&[false; N], exact, |ctx, bits| {
+        let (a, line) = bits.split_at(Fq12::ARITY);
+        let a = Fq12::from_wires(a).unwrap();
+        let (c0, rest) = line.split_at(line.len() - 2 * Fq2::ARITY);
+        let (c1, c4) = rest.split_at(Fq2::ARITY);
+        let c1 = Fq2::from_wires(c1).unwrap();
+        let c4 = Fq2::from_wires(c4).unwrap();
+        match &fixed_c0 {
+            Some(k) => Fq12::mul_by_014_constant0_montgomery(ctx, &a, k, &c1, &c4),
+            None => Fq12::mul_by_014_montgomery(ctx, &a, &Fq2::from_wires(c0).unwrap(), &c1, &c4),
+        }
+        .to_wires_vec()
+    })
+}
+
+// Sample the first prepared line. Fq scales x by the real part of c1.
+// The M-type sparse product uses all of c0 with variable, already scaled c1 and c4.
 fn line_product(target: &str, exact: bool) -> Report {
     const KEY: &[u8; 632] = include_bytes!("../../../g16fixtures/fixtures/measurement.vk");
     const CONFIG: &[u8] = include_bytes!("../../example_config/compile_time.json");
@@ -54,11 +77,14 @@ fn line_product(target: &str, exact: bool) -> Report {
             prepared.delta_g2_neg_pc
         };
         assert_eq!(q.ell_coeffs.len(), 68);
-        let c = Bls::as_montgomery(q.ell_coeffs[0].1.c0);
-        (
-            unary::<BLS, _, _>(exact, |ctx, a| Bls::mul_by_constant_montgomery(ctx, a, &c))?,
-            KEY.as_slice(),
-        )
+        let report = if target.starts_with("bls12-381-fq12-") {
+            let c0 = Fq2::as_montgomery(q.ell_coeffs[0].0);
+            sparse_line::<{ Fq12::ARITY + 2 * Fq2::ARITY }>(exact, Some(c0))?
+        } else {
+            let c = Bls::as_montgomery(q.ell_coeffs[0].1.c0);
+            unary::<BLS, _, _>(exact, |ctx, a| Bls::mul_by_constant_montgomery(ctx, a, &c))?
+        };
+        (report, KEY.as_slice())
     } else {
         let input = serde_json::from_slice::<CompileTimeData>(CONFIG)?.into_compiletime_input();
         let prepared = prepare_verifying_key(&input.vk);
@@ -104,10 +130,29 @@ pub(super) fn measure(target: &str, exact: bool) -> Result<Option<Value>, Box<dy
             bigint::equal(ctx, &square.0, &a.0)
         }),
         "bls12-381-fq-sqrt" => unary::<BLS, _, _>(exact, |ctx, a| Bls::sqrt_montgomery(ctx, a).1),
+        "bls12-381-fq12-mul" => binary::<{ 2 * Fq12::ARITY }, _>(exact, Fq12::mul_montgomery),
+        "bls12-381-fq12-square" => unary::<{ Fq12::ARITY }, _, _>(exact, Fq12::square_montgomery),
+        "bls12-381-fq12-cyclotomic-square" => {
+            unary::<{ Fq12::ARITY }, _, _>(exact, Fq12::cyclotomic_square_montgomery)
+        }
+        // The denominator selector consumes the validity bit. Only the inverse is terminal.
+        "bls12-381-fq12-inverse" => {
+            unary::<{ Fq12::ARITY }, _, _>(exact, |ctx, a| Fq12::inverse_montgomery(ctx, a).0)
+        }
+        "bls12-381-fq12-conjugate" => unary::<{ Fq12::ARITY }, _, _>(exact, Fq12::conjugate),
+        "bls12-381-fq12-frobenius-1" => {
+            unary::<{ Fq12::ARITY }, _, _>(exact, |ctx, a| Fq12::frobenius_montgomery(ctx, a, 1))
+        }
+        "bls12-381-fq12-frobenius-2" => {
+            unary::<{ Fq12::ARITY }, _, _>(exact, |ctx, a| Fq12::frobenius_montgomery(ctx, a, 2))
+        }
+        "bls12-381-fq12-mul-by-014" => sparse_line::<{ Fq12::ARITY + 3 * Fq2::ARITY }>(exact, None),
         "bn254-fq-mul-gamma"
         | "bn254-fq-mul-delta"
         | "bls12-381-fq-mul-gamma"
-        | "bls12-381-fq-mul-delta" => line_product(target, exact),
+        | "bls12-381-fq-mul-delta"
+        | "bls12-381-fq12-mul-by-014-gamma"
+        | "bls12-381-fq12-mul-by-014-delta" => line_product(target, exact),
         _ => return Ok(None),
     };
     Ok(Some(report?))

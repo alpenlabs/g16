@@ -87,6 +87,38 @@ fn line_products_use_the_recorded_fixture() {
 }
 
 #[test]
+fn fq12_conjugate_passes_through_the_first_half() {
+    let report = measure_without_writing_files("--exact", "bls12-381-fq12-conjugate");
+    let outputs: Vec<u64> = serde_json::from_value(report["output_ids"].clone()).unwrap();
+    assert_eq!(report["primary_inputs"], 4572);
+    assert_eq!(outputs.len(), 4572);
+    assert!(outputs[..2286].iter().copied().eq(2..2288));
+    assert!(outputs[2286..].iter().all(|&id| id >= 4574));
+    // Only the six negations produce gate outputs, each with one extra dead result.
+    assert_eq!(report["zero_credit_outputs"], 6 * 382);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "run sparse Fq12 products in release")]
+fn fq12_lines_replace_only_c0_with_a_fixture_constant() {
+    let key = include_bytes!("../../g16fixtures/fixtures/measurement.vk");
+    let line = |suffix: &str, inputs: usize| {
+        let target = format!("bls12-381-fq12-mul-by-014{suffix}");
+        let report = measure_without_writing_files("--counts-only", &target);
+        assert_eq!(report["primary_inputs"], inputs);
+        assert_eq!(report["output_ids"].as_array().unwrap().len(), 4572);
+        report
+    };
+    let variable = line("", 4572 + 3 * 762);
+    let gamma = line("-gamma", 4572 + 2 * 762);
+    let delta = line("-delta", 4572 + 2 * 762);
+    assert!(variable.get("key_source_blake3").is_none());
+    assert_eq!(gamma["key_source_blake3"], blake3::hash(key).to_string());
+    assert_eq!(gamma["key_source_blake3"], delta["key_source_blake3"]);
+    assert_ne!(gamma["source_gates"], delta["source_gates"]);
+}
+
+#[test]
 #[cfg_attr(debug_assertions, ignore = "run full streaming inversions in release")]
 fn inverse_counts_match_streaming_execution() {
     use g16ckt::{
