@@ -21,6 +21,7 @@ tracing_max_level = ["tracing/max_level_trace", "tracing/release_max_level_info"
 tracing_scopes = []
 
 [dependencies]
+ark-bls12-381 = "0.5.0"
 ark-bn254 = "0.5.0"
 ark-crypto-primitives = "0.5.0"
 ark-ec = "0.5.0"
@@ -48,7 +49,6 @@ serde = { version = "1.0.225", features = ["derive"] }
 ark-serialize = "0.5.0"
 
 [dev-dependencies]
-ark-bls12-381 = "0.5.0"
 ark-ec = "0.5.0"
 ark-relations = "0.5.0"
 serde_json = "1.0"
