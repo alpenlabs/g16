@@ -1,4 +1,4 @@
-//! Base fields and the BLS tower. Primary inputs specify the wire shape.
+//! Base fields, the BLS tower and the three-pair Miller loop. Primary inputs specify the wire shape.
 
 use std::error::Error;
 
@@ -12,7 +12,7 @@ use g16ckt::{
     circuit::{FromWires, StreamingMode, WiresArity, WiresObject},
     gadgets::{
         bigint,
-        bls12_381::{Fq as Bls, Fq2, Fq12},
+        bls12_381::{Fq as Bls, Fq2, Fq12, G1Projective, G2Projective, pairing},
     },
 };
 use serde_json::{Value, json};
@@ -59,17 +59,44 @@ fn sparse_line<const N: usize>(exact: bool, fixed_c0: Option<NativeFq2>) -> Repo
     })
 }
 
+const KEY: &[u8; 632] = include_bytes!("../../../g16fixtures/fixtures/measurement.vk");
+
+fn fixture_key() -> Result<VerifyingKey<Bls12_381>, Box<dyn Error>> {
+    if KEY[336..344] != 6u64.to_le_bytes() {
+        return Err("expected six BLS fixture coefficients".into());
+    }
+    Ok(VerifyingKey::deserialize_compressed(KEY.as_slice())?)
+}
+
+fn miller_loop(exact: bool) -> Report {
+    let vk = fixture_key()?;
+    let gamma = pairing::ell_coeffs(-vk.gamma_g2).ok_or("missing −γ lines")?;
+    let delta = pairing::ell_coeffs(-vk.delta_g2).ok_or("missing −δ lines")?;
+    const G1_BITS: usize = 3 * G1Projective::ARITY;
+    let mut report = count(
+        &[false; G1_BITS + G2Projective::ARITY],
+        exact,
+        |ctx, wires| {
+            let (g1, g2) = wires.split_at(G1_BITS);
+            let mut points = g1.chunks_exact(G1Projective::ARITY);
+            let [a, prepared, c] =
+                std::array::from_fn(|_| G1Projective::from_wires(points.next().unwrap()).unwrap());
+            let b = G2Projective::from_wires(g2).unwrap();
+            pairing::multi_miller_loop_montgomery(ctx, &a, &b, &prepared, &gamma, &c, &delta)
+                .to_wires_vec()
+        },
+    )?;
+    report["key_source_blake3"] = json!(blake3::hash(KEY).to_string());
+    Ok(report)
+}
+
 // Sample the first prepared line. Fq scales x by the real part of c1.
 // The M-type sparse product uses all of c0 with variable, already scaled c1 and c4.
 fn line_product(target: &str, exact: bool) -> Report {
-    const KEY: &[u8; 632] = include_bytes!("../../../g16fixtures/fixtures/measurement.vk");
     const CONFIG: &[u8] = include_bytes!("../../example_config/compile_time.json");
     let gamma = target.ends_with("-gamma");
     let (mut report, source) = if target.starts_with("bls12-381-") {
-        if KEY[336..344] != 6u64.to_le_bytes() {
-            return Err("expected six BLS fixture coefficients".into());
-        }
-        let vk = VerifyingKey::<Bls12_381>::deserialize_compressed(KEY.as_slice())?;
+        let vk = fixture_key()?;
         let prepared = prepare_verifying_key(&vk);
         let q = if gamma {
             prepared.gamma_g2_neg_pc
@@ -105,6 +132,7 @@ fn line_product(target: &str, exact: bool) -> Report {
 
 pub(super) fn measure(target: &str, exact: bool) -> Result<Option<Value>, Box<dyn Error>> {
     let report = match target {
+        "bls12-381-miller-loop" => miller_loop(exact),
         "bn254-fq-double" => unary::<BN, _, _>(exact, Bn::double),
         "bls12-381-fq-double" => unary::<BLS, _, _>(exact, Bls::double),
         "bn254-fq-add" => binary::<{ 2 * BN }, _>(exact, Bn::add),
