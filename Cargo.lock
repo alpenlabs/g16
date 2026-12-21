@@ -1057,6 +1057,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "g16fixtures"
+version = "0.1.0"
+dependencies = [
+ "ark-bls12-381",
+ "ark-groth16",
+ "ark-relations",
+ "ark-serialize",
+ "rand_chacha",
+]
+
+[[package]]
 name = "g16gen"
 version = "0.1.0"
 dependencies = [
