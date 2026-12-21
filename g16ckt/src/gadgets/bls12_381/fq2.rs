@@ -70,6 +70,13 @@ impl Fq2 {
         Self(std::array::from_fn(|i| Fq::add(circuit, &a.0[i], &b.0[i])))
     }
 
+    pub(super) fn add_constant(circuit: &mut impl CircuitContext, a: &Self, b: &NativeFq2) -> Self {
+        Self([
+            Fq::add_constant(circuit, &a.0[0], &b.c0),
+            Fq::add_constant(circuit, &a.0[1], &b.c1),
+        ])
+    }
+
     pub fn sub(circuit: &mut impl CircuitContext, a: &Self, b: &Self) -> Self {
         Self(std::array::from_fn(|i| Fq::sub(circuit, &a.0[i], &b.0[i])))
     }

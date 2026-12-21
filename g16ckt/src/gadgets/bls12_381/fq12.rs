@@ -4,7 +4,7 @@ use ark_ff::Fp12Config;
 use super::{Fq, Fq2, Fq6};
 use crate::{
     CircuitContext, Gate, WireId,
-    ark::bls12_381::Fq12 as NativeFq12,
+    ark::bls12_381::{Fq2 as NativeFq2, Fq12 as NativeFq12},
     circuit::{FromWires, WiresArity, WiresObject},
     component,
     gadgets::bigint::{self, BigIntWires},
@@ -98,6 +98,54 @@ impl Fq12 {
         let high = Fq6::mul_by_nonresidue(circuit, &a1b1);
         Self([
             Fq6::add(circuit, &a0b0, &high),
+            Fq6::sub(circuit, &product, &diagonal),
+        ])
+    }
+
+    /// Multiply by c0 + c1·v + c4·v·w, the M-type line shape in Montgomery form.
+    pub fn mul_by_014_montgomery(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        c0: &Fq2,
+        c1: &Fq2,
+        c4: &Fq2,
+    ) -> Self {
+        Self::mul_by_014_with(circuit, a, c1, c4, |ctx, x, y| {
+            Fq6::mul_by_01_montgomery(ctx, x, c0, y)
+        })
+    }
+
+    /// As in [`Self::mul_by_014_montgomery`], with a host c0 encoded by [`Fq2::as_montgomery`].
+    pub fn mul_by_014_constant0_montgomery(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        c0: &NativeFq2,
+        c1: &Fq2,
+        c4: &Fq2,
+    ) -> Self {
+        Self::mul_by_014_with(circuit, a, c1, c4, |ctx, x, y| {
+            Fq6::mul_by_01_constant0_montgomery(ctx, x, c0, y)
+        })
+    }
+
+    // As in ark_ff's Fp12::mul_by_014, the two 01 products share c0.
+    fn mul_by_014_with<C: CircuitContext>(
+        circuit: &mut C,
+        a: &Self,
+        c1: &Fq2,
+        c4: &Fq2,
+        mul_by_01: impl Fn(&mut C, &Fq6, &Fq2) -> Fq6,
+    ) -> Self {
+        let [a0, a1] = &a.0;
+        let low = mul_by_01(circuit, a0, c1);
+        let high = Fq6::mul_by_1_montgomery(circuit, a1, c4);
+        let a_sum = Fq6::add(circuit, a0, a1);
+        let c_sum = Fq2::add(circuit, c1, c4);
+        let product = mul_by_01(circuit, &a_sum, &c_sum);
+        let diagonal = Fq6::add(circuit, &low, &high);
+        let reduced = Fq6::mul_by_nonresidue(circuit, &high);
+        Self([
+            Fq6::add(circuit, &low, &reduced),
             Fq6::sub(circuit, &product, &diagonal),
         ])
     }
@@ -286,6 +334,50 @@ mod tests {
             let mut conjugate = x;
             conjugate.conjugate_in_place();
             assert_montgomery(&result.output_value, &[x, conjugate, x * y, x.square()]);
+        }
+    }
+
+    #[test]
+    fn sparse_products_match_dense() {
+        let mut rng = ChaCha20Rng::seed_from_u64(381);
+        let x = NativeFq12::rand(&mut rng);
+        let (zero, one) = (NativeFq2::ZERO, NativeFq2::ONE);
+        let alternate = NativeFq2::rand(&mut rng);
+        let second = Fq2::as_montgomery(alternate);
+        for [c0, c1, c4] in [
+            [zero, zero, zero],
+            [one, zero, zero],
+            [zero, one, zero],
+            [zero, zero, one],
+            std::array::from_fn(|_| NativeFq2::rand(&mut rng)),
+        ] {
+            let line =
+                |c| NativeFq12::new(NativeFq6::new(c, c1, zero), NativeFq6::new(zero, c4, zero));
+            let y = line(c0);
+            let constant = Fq2::as_montgomery(c0);
+            let mut input = [false; 9144];
+            input[..4572].copy_from_slice(&encoded(x));
+            input[4572..].copy_from_slice(&encoded(y));
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 65536, |ctx, wires| {
+                    let a = Fq12::from_wires(&wires[..4572]).unwrap();
+                    let b = Fq12::from_wires(&wires[4572..]).unwrap();
+                    let [b0, b1, _] = &b.0[0].0;
+                    let b4 = &b.0[1].0[1];
+                    [
+                        Fq12::mul_by_014_montgomery(ctx, &a, b0, b1, b4),
+                        Fq12::mul_by_014_constant0_montgomery(ctx, &a, &constant, b1, b4),
+                        Fq12::mul_by_014_constant0_montgomery(ctx, &a, &second, b1, b4),
+                        Fq12::mul_montgomery(ctx, &a, &b),
+                    ]
+                    .iter()
+                    .flat_map(Fq12::to_wires_vec)
+                    .collect()
+                });
+            assert_montgomery(
+                &result.output_value,
+                &[x * y, x * y, x * line(alternate), x * y],
+            );
         }
     }
 
