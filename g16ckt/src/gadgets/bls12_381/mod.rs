@@ -8,6 +8,7 @@ mod fr;
 mod g1;
 mod g2;
 mod serialize;
+mod subgroup_g1;
 
 pub use fq::Fq;
 pub use fq2::Fq2;
