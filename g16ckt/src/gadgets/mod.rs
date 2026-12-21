@@ -3,6 +3,7 @@ pub mod bigint;
 pub mod bls12_381;
 pub mod bn254;
 pub mod groth16;
+pub mod groth16_bls12_381;
 pub mod hash;
 
 pub use groth16::{groth16_verify, groth16_verify_compressed};
