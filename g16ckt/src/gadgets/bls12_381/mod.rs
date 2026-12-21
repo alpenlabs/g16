@@ -16,4 +16,4 @@ pub use fq12::Fq12;
 pub use fr::Fr;
 pub use g1::G1Projective;
 pub use g2::G2Projective;
-pub use serialize::{DecompressedG1Wires, ProofEncoding};
+pub use serialize::{DecompressedG1Wires, DecompressedG2Wires, ProofEncoding};
