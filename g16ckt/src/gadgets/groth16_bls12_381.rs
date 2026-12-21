@@ -1,19 +1,25 @@
-//! Typed BLS12-381 proof inputs for the streaming circuit.
+//! Typed BLS12-381 Groth16 verification in the streaming circuit.
 
-use ark_ec::PrimeGroup;
+use ark_ec::{PrimeGroup, pairing::Pairing};
 use ark_ff::PrimeField;
+use ark_groth16::VerifyingKey;
+use ark_relations::r1cs::SynthesisError;
+use ark_serialize::CanonicalSerialize;
 
 use crate::{
     CircuitContext, Gate, WireId,
     ark::bls12_381::{
-        Fq as NativeFq, Fr as NativeFr, G1Projective as NativeG1, G2Projective as NativeG2,
+        Bls12_381, Fq as NativeFq, Fr as NativeFr, G1Projective as NativeG1,
+        G2Projective as NativeG2,
     },
     circuit::{
-        CircuitInput, CircuitMode, EncodeInput, FALSE_WIRE, FromWires, TRUE_WIRE, WiresObject,
+        CircuitInput, CircuitMode, EncodeInput, FALSE_WIRE, FromWires, OffCircuitParam, TRUE_WIRE,
+        WiresObject,
     },
+    component,
     gadgets::{
         bigint::{self, BigIntWires},
-        bls12_381::{Fq, Fr, G1Projective, G2Projective},
+        bls12_381::{Fq, Fq12, Fr, G1Projective, G2Projective, pairing},
     },
 };
 
@@ -103,9 +109,7 @@ impl Groth16VerifyInputWires {
             for chunk in bits.chunks_exact_mut(width) {
                 let raw = BigIntWires::from_bits(chunk.iter().copied());
                 let canonical = bigint::less_than_constant(circuit, &raw, &modulus);
-                let next = circuit.issue_wire();
-                circuit.add_gate(Gate::and(valid, canonical, next));
-                valid = next;
+                valid = and(circuit, valid, canonical);
                 chunk.copy_from_slice(&bigint::self_or_zero(circuit, &raw, canonical).bits);
             }
         }
@@ -129,28 +133,161 @@ impl Groth16VerifyInputWires {
             G2Projective::satisfies_curve_equation(circuit, &safe.b),
             G1Projective::satisfies_curve_equation(circuit, &safe.c),
         ] {
-            let next = circuit.issue_wire();
-            circuit.add_gate(Gate::and(valid, check, next));
-            valid = next;
+            valid = and(circuit, valid, check);
         }
 
-        let constant = |bit| if bit { TRUE_WIRE } else { FALSE_WIRE };
-        let g1 = G1Projective::from_wires(
-            &G1Projective::to_montgomery_bits(&NativeG1::generator()).map(constant),
-        )
-        .unwrap();
+        let normalized = Self {
+            public: safe.public,
+            a,
+            b,
+            c,
+        };
+        (normalized.or_generators(circuit, valid), valid)
+    }
+
+    // Guard both the on-curve precondition of subgroup checks and the
+    // subgroup precondition of the Miller loop. Keep each failure flag.
+    fn or_generators(self, circuit: &mut impl CircuitContext, valid: WireId) -> Self {
+        let g1 = generator_g1();
         let g2 = G2Projective::from_wires(
             &G2Projective::to_montgomery_bits(&NativeG2::generator()).map(constant),
         )
         .unwrap();
-        let normalized = Self {
-            public: safe.public,
-            a: G1Projective::select(circuit, &a, &g1, valid),
-            b: G2Projective::select(circuit, &b, &g2, valid),
-            c: G1Projective::select(circuit, &c, &g1, valid),
-        };
-        (normalized, valid)
+        Self {
+            public: self.public,
+            a: G1Projective::select(circuit, &self.a, &g1, valid),
+            b: G2Projective::select(circuit, &self.b, &g2, valid),
+            c: G1Projective::select(circuit, &self.c, &g1, valid),
+        }
     }
+
+    fn checked_proof(&self, circuit: &mut impl CircuitContext) -> (Self, WireId) {
+        let (proof, mut valid) = self.validate_and_normalize(circuit);
+        for member in [
+            G1Projective::is_in_correct_subgroup_assuming_on_curve(circuit, &proof.a),
+            G2Projective::is_in_correct_subgroup_assuming_on_curve(circuit, &proof.b),
+            G1Projective::is_in_correct_subgroup_assuming_on_curve(circuit, &proof.c),
+        ] {
+            valid = and(circuit, valid, member);
+        }
+        (proof.or_generators(circuit, valid), valid)
+    }
+}
+
+fn constant(bit: bool) -> WireId {
+    if bit { TRUE_WIRE } else { FALSE_WIRE }
+}
+
+fn generator_g1() -> G1Projective {
+    G1Projective::from_wires(
+        &G1Projective::to_montgomery_bits(&NativeG1::generator()).map(constant),
+    )
+    .unwrap()
+}
+
+fn and(circuit: &mut impl CircuitContext, a: WireId, b: WireId) -> WireId {
+    let out = circuit.issue_wire();
+    circuit.add_gate(Gate::and(a, b, out));
+    out
+}
+
+impl OffCircuitParam for VerifyingKey<Bls12_381> {
+    fn to_key_bytes(&self) -> Vec<u8> {
+        // Canonical encoding includes the vector length and every coefficient.
+        let mut bytes = Vec::with_capacity(self.compressed_size());
+        self.serialize_compressed(&mut bytes)
+            .expect("write VK to memory");
+        bytes
+    }
+}
+
+struct PreparedInput {
+    point: G1Projective,
+    is_invertible_msm: WireId,
+}
+
+impl PreparedInput {
+    // As in ark_groth16::Groth16::prepare_inputs, include the bias even
+    // when the public vector is empty. Only the final sum must be finite.
+    fn new(circuit: &mut impl CircuitContext, public: &[Fr], vk: &VerifyingKey<Bls12_381>) -> Self {
+        let bases: Vec<_> = vk.gamma_abc_g1[1..]
+            .iter()
+            .copied()
+            .map(NativeG1::from)
+            .collect();
+        let bias = NativeG1::from(vk.gamma_abc_g1[0]);
+        let sum = G1Projective::msm_with_constant_bases_montgomery(circuit, public, &bases, &bias);
+        let infinity = bigint::equal_zero(circuit, &BigIntWires::from_bits(sum.z.to_wires_vec()));
+        let is_invertible_msm = circuit.issue_wire();
+        circuit.add_gate(Gate::not(infinity, is_invertible_msm));
+
+        // Keep the original flag while supplying a finite point to both
+        // normalization and the unconditional three-pair loop.
+        let safe = G1Projective::select(circuit, &sum, &generator_g1(), is_invertible_msm);
+        let (point, _) = G1Projective::to_affine_montgomery(circuit, &safe);
+        Self {
+            point,
+            is_invertible_msm,
+        }
+    }
+
+    fn accept(
+        &self,
+        circuit: &mut impl CircuitContext,
+        proof_valid: WireId,
+        pairing_matches: WireId,
+    ) -> WireId {
+        let valid = and(circuit, proof_valid, pairing_matches);
+        and(circuit, valid, self.is_invertible_msm)
+    }
+}
+
+// Follow ark_groth16::Groth16::verify_proof_with_prepared_inputs. The
+// constant target and all twelve output coefficients use the circuit radix.
+#[component(offcircuit_args = "vk")]
+fn pairing_matches(
+    circuit: &mut impl CircuitContext,
+    a: &G1Projective,
+    b: &G2Projective,
+    prepared: &G1Projective,
+    c: &G1Projective,
+    vk: &VerifyingKey<Bls12_381>,
+) -> WireId {
+    let gamma = pairing::ell_coeffs(-vk.gamma_g2).expect("finite gamma");
+    let delta = pairing::ell_coeffs(-vk.delta_g2).expect("finite delta");
+    let raw = pairing::multi_miller_loop_montgomery(circuit, a, b, prepared, &gamma, c, &delta);
+    let (result, nonzero) = pairing::final_exponentiation_montgomery(circuit, &raw);
+    let target = Bls12_381::pairing(vk.alpha_g1, vk.beta_g2).0;
+    let expected = Fq12::to_bits(Fq12::as_montgomery(target));
+    let equal = bigint::equal(
+        circuit,
+        &BigIntWires::from_bits(result.to_wires_vec()),
+        &BigIntWires::from_bits(expected.map(constant)),
+    );
+    and(circuit, nonzero, equal)
+}
+
+/// Verify a typed BLS12-381 Groth16 proof against a trusted native key.
+///
+/// Reject an incorrect coefficient count or an identity γ or δ before
+/// emitting any gates. Invalid proof inputs yield a false wire. In addition
+/// to the pairing equation, require finite proof points and a finite final
+/// prepared input, including when there are no public scalars.
+pub fn groth16_verify(
+    circuit: &mut impl CircuitContext,
+    input: &Groth16VerifyInputWires,
+    vk: &VerifyingKey<Bls12_381>,
+) -> Result<WireId, SynthesisError> {
+    if vk.gamma_abc_g1.len() != input.public.len() + 1
+        || vk.gamma_g2.infinity
+        || vk.delta_g2.infinity
+    {
+        return Err(SynthesisError::MalformedVerifyingKey);
+    }
+    let (proof, valid) = input.checked_proof(circuit);
+    let prepared = PreparedInput::new(circuit, &proof.public, vk);
+    let matches = pairing_matches(circuit, &proof.a, &proof.b, &prepared.point, &proof.c, vk);
+    Ok(prepared.accept(circuit, valid, matches))
 }
 
 #[cfg(test)]
@@ -317,5 +454,131 @@ mod tests {
         assert!(run(bits.clone())[WIDTH]);
         bits[510..891].copy_from_slice(&NativeFq::MODULUS.to_bits_le()[..381]);
         assert!(!run(bits)[WIDTH]);
+    }
+
+    fn test_key() -> VerifyingKey<Bls12_381> {
+        let p = NativeG1::generator().into_affine();
+        let q = NativeG2::generator().into_affine();
+        VerifyingKey {
+            alpha_g1: p,
+            beta_g2: q,
+            gamma_g2: q,
+            delta_g2: -q,
+            gamma_abc_g1: vec![p, p, -p],
+        }
+    }
+
+    #[test]
+    fn key_encoding_retains_the_ordered_coefficients() {
+        use ark_serialize::CanonicalDeserialize;
+
+        let mut key = test_key();
+        let encoded = key.to_key_bytes();
+        let decoded = VerifyingKey::deserialize_compressed(encoded.as_slice()).unwrap();
+        assert_eq!(key, decoded);
+        key.gamma_abc_g1.swap(1, 2);
+        assert_ne!(key.to_key_bytes(), encoded);
+    }
+
+    #[test]
+    fn invalid_key_shape_fails_before_emitting_gates() {
+        for case in 0..5 {
+            let mut vk = test_key();
+            match case {
+                0 => vk.gamma_abc_g1.clear(),
+                1 => vk.gamma_abc_g1.truncate(2),
+                2 => vk.gamma_abc_g1.push(vk.alpha_g1),
+                3 => vk.gamma_g2 = NativeG2::ZERO.into_affine(),
+                _ => vk.delta_g2 = NativeG2::ZERO.into_affine(),
+            }
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, bool>(sample(), 8192, |ctx, input| {
+                    assert_eq!(
+                        groth16_verify(ctx, input, &vk),
+                        Err(SynthesisError::MalformedVerifyingKey)
+                    );
+                    FALSE_WIRE
+                });
+            assert_eq!(result.gate_count.total_gate_count(), 0);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run the complete MSM with --release")]
+    fn final_identity_rejects_even_with_valid_proof_and_matching_pairing() {
+        let g = NativeG1::generator();
+        let p = g.double();
+        let o = NativeG1::ZERO;
+        for (public, coefficients, sum) in [
+            (vec![], vec![p], p),
+            (vec![], vec![o], o),
+            (vec![NativeFr::ZERO], vec![p, -p], p),
+            (vec![NativeFr::ONE], vec![p, -p], o),
+            (vec![NativeFr::ONE; 2], vec![p, -p, p], p),
+        ] {
+            let mut vk = test_key();
+            vk.gamma_abc_g1 = NativeG1::normalize_batch(&coefficients);
+            let input = Groth16VerifyInput { public, ..sample() };
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 65536, |ctx, wires| {
+                    let prepared = PreparedInput::new(ctx, &wires.public, &vk);
+                    // Isolate the final sum from every other reason for rejection.
+                    let accept = prepared.accept(ctx, TRUE_WIRE, TRUE_WIRE);
+                    let mut output = prepared.point.to_wires_vec();
+                    output.extend([prepared.is_invertible_msm, accept]);
+                    output
+                });
+            let (point, flags) = result.output_value.split_at(G1Projective::N_BITS);
+            let finite = sum != o;
+            let expected = if finite { sum.into_affine().into() } else { g };
+            assert_eq!(point, G1Projective::to_montgomery_bits(&expected));
+            assert_eq!(flags, [finite, finite]);
+        }
+    }
+
+    #[test]
+    #[ignore = "run all three subgroup checks with --release"]
+    fn each_proof_position_must_be_in_the_correct_subgroup() {
+        let g1 = NativeG1::new_unchecked(NativeFq::ZERO, 2u8.into(), NativeFq::ONE);
+        let g2 = NativeG2::new_unchecked(
+            -NativeFq2::ONE,
+            NativeFq2::new(2u8.into(), 1u8.into()),
+            NativeFq2::ONE,
+        );
+        for member in [
+            g1.into_affine().is_in_correct_subgroup_assuming_on_curve(),
+            g2.into_affine().is_in_correct_subgroup_assuming_on_curve(),
+        ] {
+            assert!(!member);
+        }
+        assert!(g1.into_affine().is_on_curve() && g2.into_affine().is_on_curve());
+        let mut vk = test_key();
+        vk.gamma_abc_g1.truncate(1);
+        for case in 0..4 {
+            let mut input = sample();
+            input.public.clear();
+            match case {
+                0 => input.a = g1,
+                1 => input.b = g2,
+                2 => input.c = g1,
+                // Even after substitution with subgroup generators, retain
+                // the earlier proof validation failure.
+                _ => input.a = NativeG1::ZERO,
+            }
+            let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+                input,
+                131072,
+                |ctx, wires| {
+                    let (_, valid) = wires.checked_proof(ctx);
+                    let prepared = PreparedInput::new(ctx, &[], &vk);
+                    vec![
+                        valid,
+                        prepared.is_invertible_msm,
+                        prepared.accept(ctx, valid, TRUE_WIRE),
+                    ]
+                },
+            );
+            assert_eq!(result.output_value, [false, true, false]);
+        }
     }
 }
