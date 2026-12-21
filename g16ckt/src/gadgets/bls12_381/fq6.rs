@@ -96,6 +96,10 @@ impl Fq6 {
         Self(a.0.each_ref().map(|c| Fq2::neg(circuit, c)))
     }
 
+    pub(super) fn double(circuit: &mut impl CircuitContext, a: &Self) -> Self {
+        Self(a.0.each_ref().map(|c| Fq2::double(circuit, c)))
+    }
+
     /// Multiply by the Fq12 tower nonresidue v, reducing v³ to ξ.
     pub fn mul_by_nonresidue(circuit: &mut impl CircuitContext, a: &Self) -> Self {
         let [a0, a1, a2] = &a.0;
