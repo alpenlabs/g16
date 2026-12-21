@@ -1065,6 +1065,7 @@ dependencies = [
  "ark-relations",
  "ark-serialize",
  "rand_chacha",
+ "rayon",
 ]
 
 [[package]]
