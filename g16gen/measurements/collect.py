@@ -1,9 +1,11 @@
-"""Write Fq and BLS tower measurements to stdout using a release g16gen binary."""
+"""Write field and Miller loop measurements to stdout using a release g16gen binary."""
 
 import csv
 import json
 import subprocess
 import sys
+
+MILLER = "bls12-381-miller-loop"
 
 
 def targets():
@@ -25,6 +27,7 @@ def targets():
         ("mul-by-014-delta", 6096, 0),
     ]:
         yield f"bls12-381-fq12-{op}", inputs, 4572, passed
+    yield MILLER, 5715, 4572, 0
 
 
 def collect(binary):
@@ -36,8 +39,16 @@ def collect(binary):
     writer = csv.DictWriter(sys.stdout, columns, lineterminator="\n")
     writer.writeheader()
     for target, inputs, expected, passed in targets():
-        raw = subprocess.check_output([binary, "measure", "--exact", target])
-        report = json.loads(raw)
+        flag = "--counts-only" if target == MILLER else "--exact"
+        report = json.loads(subprocess.check_output([binary, "measure", flag, target]))
+        if target == MILLER:
+            # Counts-only omits the target name and some replay fields.
+            report.setdefault("target", target)
+            for field in (
+                "max_fanout", "peak_scratch_slots", "zero_credit_outputs", "peak_transient_slots"
+            ):
+                if report.setdefault(field, None) is not None:
+                    raise ValueError(f"unexpected {field} for {target}")
         outputs = report["output_ids"]
         if (
             report["target"] != target
@@ -46,7 +57,7 @@ def collect(binary):
             or len(set(outputs)) != expected
             or outputs[:passed] != list(range(2, 2 + passed))
             or any(not 2 + inputs <= i < report["normalized_ids"] for i in outputs[passed:])
-            or report["zero_credit_outputs"] < expected - passed
+            or (target != MILLER and report["zero_credit_outputs"] < expected - passed)
         ):
             raise ValueError(f"unexpected inputs or outputs for {target}")
         report["outputs"] = len(outputs)

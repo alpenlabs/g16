@@ -1,10 +1,10 @@
-//! BLS12-381 M-twist line preparation and evaluation.
+//! BLS12-381 M-twist lines and the signed three-pair Miller loop.
 
 use ark_bls12_381::{Config, Fq2 as NativeFq2, G2Affine};
-use ark_ec::bls12::G2Prepared;
-use ark_ff::{BigInteger, PrimeField};
+use ark_ec::bls12::{Bls12Config, G2Prepared};
+use ark_ff::{AdditiveGroup, BigInteger, BitIteratorBE, Field, PrimeField};
 
-use super::{Fq, Fq2, Fq6, Fq12, G1Projective};
+use super::{Fq, Fq2, Fq6, Fq12, G1Projective, G2Projective};
 use crate::{
     CircuitContext, WireId,
     circuit::{OffCircuitParam, WiresObject},
@@ -93,11 +93,56 @@ pub fn ell_by_constant_montgomery(
     Fq12::mul_by_014_constant0_montgomery(circuit, f, &c0, &c1, &c4)
 }
 
+/// Raw Miller product for (A, B), (prepared input, −γ) and (C, −δ).
+///
+/// Supply finite subgroup points in affine form (Z = 1) on Montgomery wires
+/// and the two trusted tables from [`ell_coeffs`]. The caller checks validity
+/// and handles any identity before this loop. The result is still Montgomery.
+pub fn multi_miller_loop_montgomery<C: CircuitContext>(
+    circuit: &mut C,
+    a: &G1Projective,
+    b: &G2Projective,
+    prepared: &G1Projective,
+    neg_gamma: &[EllCoeff; 68],
+    c: &G1Projective,
+    neg_delta: &[EllCoeff; 68],
+) -> Fq12 {
+    let zero = Fq2::montgomery_constant(NativeFq2::ZERO);
+    let one = Fq2::montgomery_constant(NativeFq2::ONE);
+    let mut f = Fq12([
+        Fq6([one, zero.clone(), zero.clone()]),
+        Fq6(std::array::from_fn(|_| zero.clone())),
+    ]);
+    let mut r = G2HomProjective::from_affine(b);
+    let mut rows = neg_gamma.iter().zip(neg_delta);
+    let mut multiply_lines = |ctx: &mut C, f: &Fq12, line: &Fq6| {
+        let (gamma, delta) = rows.next().expect("missing prepared line");
+        let f = ell_montgomery(ctx, f, line, a);
+        let f = ell_by_constant_montgomery(ctx, &f, gamma, prepared);
+        ell_by_constant_montgomery(ctx, &f, delta, c)
+    };
+
+    for bit in BitIteratorBE::without_leading_zeros(Config::X).skip(1) {
+        f = Fq12::square_montgomery(circuit, &f);
+        let double = r.double_in_place(circuit);
+        f = multiply_lines(circuit, &f, &double);
+        if bit {
+            let add = r.add_in_place(circuit, b);
+            f = multiply_lines(circuit, &f, &add);
+        }
+    }
+    assert!(rows.next().is_none(), "unused prepared line");
+    // BLS12-381 has negative x. Conjugate the entire product exactly once.
+    Fq12::conjugate(circuit, &f)
+}
+
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Fq6 as NativeFq6, Fq12 as NativeFq12, G1Affine};
-    use ark_ec::AffineRepr;
-    use ark_ff::{AdditiveGroup, UniformRand};
+    use ark_bls12_381::{Bls12_381, Fq6 as NativeFq6, Fq12 as NativeFq12, G1Affine};
+    use ark_ec::{AffineRepr, pairing::Pairing};
+    use ark_ff::UniformRand;
+    use ark_groth16::{VerifyingKey, prepare_verifying_key};
+    use ark_serialize::CanonicalDeserialize;
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 
@@ -179,5 +224,55 @@ mod tests {
             let expected = f * dense_line(lines[i], p);
             assert_eq!(Fq12::from_bits(raw), Some(Fq12::as_montgomery(expected)));
         }
+    }
+
+    #[test]
+    #[ignore = "run the three-pair Miller loop with --release"]
+    fn signed_multi_miller_loop_matches_arkworks() {
+        let key = include_bytes!("../../../../g16fixtures/fixtures/measurement.vk");
+        let vk = VerifyingKey::<Bls12_381>::deserialize_compressed(key.as_slice()).unwrap();
+        let pvk = prepare_verifying_key(&vk);
+        let gamma = ell_coeffs(-vk.gamma_g2).unwrap();
+        let delta = ell_coeffs(-vk.delta_g2).unwrap();
+        for (table, expected) in [(&gamma, pvk.gamma_g2_neg_pc), (&delta, pvk.delta_g2_neg_pc)] {
+            assert_eq!(expected.ell_coeffs.len(), 68);
+            for (line, (c0, c1, c2)) in table.iter().zip(expected.ell_coeffs) {
+                assert_eq!(line.0, [c0, c1, c2]);
+            }
+        }
+
+        let mut rng = ChaCha20Rng::seed_from_u64(381);
+        let [a, prepared, c] = std::array::from_fn(|_| G1Affine::rand(&mut rng));
+        let b = G2Affine::rand(&mut rng);
+        assert!([a, prepared, c].iter().all(|p| !p.is_zero()) && !b.is_zero());
+        let expected =
+            Bls12_381::multi_miller_loop([a, prepared, c], [b, -vk.gamma_g2, -vk.delta_g2]).0;
+        // The comparison must detect an omitted or doubled final conjugation.
+        assert_ne!(expected.c1, NativeFq6::ZERO);
+
+        let mut input = [false; 3 * G1Projective::N_BITS + G2Projective::N_BITS];
+        let (g1, g2) = input.split_at_mut(3 * G1Projective::N_BITS);
+        for (raw, p) in g1
+            .chunks_exact_mut(G1Projective::N_BITS)
+            .zip([a, prepared, c])
+        {
+            raw.copy_from_slice(&G1Projective::to_montgomery_bits(&p.into_group()));
+        }
+        g2.copy_from_slice(&G2Projective::to_montgomery_bits(&b.into_group()));
+        let result =
+            CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 131072, |ctx, wires| {
+                let (g1, g2) = wires.split_at(3 * G1Projective::N_BITS);
+                let mut points = g1.chunks_exact(G1Projective::N_BITS);
+                let [a, prepared, c] = std::array::from_fn(|_| {
+                    G1Projective::from_wires(points.next().unwrap()).unwrap()
+                });
+                let b = G2Projective::from_wires(g2).unwrap();
+                multi_miller_loop_montgomery(ctx, &a, &b, &prepared, &gamma, &c, &delta)
+                    .to_wires_vec()
+            });
+        assert_eq!(
+            Fq12::from_bits(&result.output_value),
+            Some(Fq12::as_montgomery(expected))
+        );
     }
 }
