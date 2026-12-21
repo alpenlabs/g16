@@ -5,9 +5,11 @@ mod fq12;
 mod fq2;
 mod fq6;
 mod fr;
+mod g1;
 
 pub use fq::Fq;
 pub use fq2::Fq2;
 pub use fq6::Fq6;
 pub use fq12::Fq12;
 pub use fr::Fr;
+pub use g1::G1Projective;
