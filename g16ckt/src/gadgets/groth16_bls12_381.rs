@@ -1,4 +1,4 @@
-//! Typed BLS12-381 Groth16 verification in the streaming circuit.
+//! Typed and compressed BLS12-381 Groth16 verification in the streaming circuit.
 
 use ark_ec::{PrimeGroup, pairing::Pairing};
 use ark_ff::PrimeField;
@@ -19,7 +19,8 @@ use crate::{
     component,
     gadgets::{
         bigint::{self, BigIntWires},
-        bls12_381::{Fq, Fq12, Fr, G1Projective, G2Projective, pairing},
+        bls12_381::{Fq, Fq12, Fr, G1Projective, G2Projective, ProofEncoding, pairing},
+        hash::blake3::{InputMessageWires, U8, blake3_hash},
     },
 };
 
@@ -267,6 +268,13 @@ fn pairing_matches(
     and(circuit, nonzero, equal)
 }
 
+fn check_key(vk: &VerifyingKey<Bls12_381>, public_len: usize) -> Result<(), SynthesisError> {
+    if vk.gamma_abc_g1.len() != public_len + 1 || vk.gamma_g2.infinity || vk.delta_g2.infinity {
+        return Err(SynthesisError::MalformedVerifyingKey);
+    }
+    Ok(())
+}
+
 /// Verify a typed BLS12-381 Groth16 proof against a trusted native key.
 ///
 /// Reject an incorrect coefficient count or an identity γ or δ before
@@ -278,16 +286,58 @@ pub fn groth16_verify(
     input: &Groth16VerifyInputWires,
     vk: &VerifyingKey<Bls12_381>,
 ) -> Result<WireId, SynthesisError> {
-    if vk.gamma_abc_g1.len() != input.public.len() + 1
-        || vk.gamma_g2.infinity
-        || vk.delta_g2.infinity
-    {
-        return Err(SynthesisError::MalformedVerifyingKey);
-    }
+    check_key(vk, input.public.len())?;
     let (proof, valid) = input.checked_proof(circuit);
     let prepared = PreparedInput::new(circuit, &proof.public, vk);
     let matches = pairing_matches(circuit, &proof.a, &proof.b, &prepared.point, &proof.c, vk);
     Ok(prepared.accept(circuit, valid, matches))
+}
+
+fn digest_wire(ctx: &mut impl CircuitContext, message: &[WireId; 288]) -> Fr {
+    let (bytes, _) = message.as_chunks::<8>();
+    let input = InputMessageWires::<36> {
+        byte_arr: std::array::from_fn(|i| U8(bytes[i])),
+    };
+    let hash = blake3_hash(ctx, input);
+    // SP1 masks byte zero with 0x1f, then reads the digest as a big-endian
+    // integer. Keep bit 252 and zero the two remaining high Fr wires.
+    let mut bits = [FALSE_WIRE; Fr::N_BITS];
+    for (i, bit) in bits[..253].iter_mut().enumerate() {
+        *bit = hash.value[31 - i / 8].0[i % 8];
+    }
+    Fr::from_wires(&bits).unwrap()
+}
+
+/// Verify 36 raw public bytes followed by the 48/96/48-byte compressed
+/// proof A/B/C. Each serialized byte is supplied least-significant bit first.
+/// The key must already have the four constant SP1 inputs folded into its bias.
+pub fn groth16_verify_compressed_over_raw_public_input(
+    ctx: &mut impl CircuitContext,
+    wires: &[WireId; 1824],
+    vk: &VerifyingKey<Bls12_381>,
+) -> Result<WireId, SynthesisError> {
+    check_key(vk, 1)?;
+    let (message, proof) = wires.split_first_chunk::<288>().unwrap();
+    let scalar = digest_wire(ctx, message);
+    let (a, rest) = proof.split_first_chunk::<384>().unwrap();
+    let (b, c) = rest.split_first_chunk::<768>().unwrap();
+    let encoding = ProofEncoding::ZcashCompressed;
+    let a = G1Projective::deserialize_checked(ctx, *a, encoding);
+    let b = G2Projective::deserialize_checked(ctx, *b, encoding);
+    let c = G1Projective::deserialize_checked(ctx, c.try_into().unwrap(), encoding);
+    let typed = Groth16VerifyInputWires {
+        public: vec![scalar],
+        a: a.point,
+        b: b.point,
+        c: c.point,
+    };
+    // Check the encoding flags independently of the typed verifier's
+    // subgroup, prepared-input finiteness and pairing checks.
+    let mut valid = groth16_verify(ctx, &typed, vk)?;
+    for flag in [a.is_valid, b.is_valid, c.is_valid] {
+        valid = and(ctx, valid, flag);
+    }
+    Ok(valid)
 }
 
 #[cfg(test)]
@@ -478,6 +528,63 @@ mod tests {
         assert_eq!(key, decoded);
         key.gamma_abc_g1.swap(1, 2);
         assert_ne!(key.to_key_bytes(), encoded);
+    }
+
+    #[test]
+    fn sp1_digest_preserves_bit_252_and_drops_three_high_bits() {
+        let top = (0u8..=255)
+            .map(|b| [b; 36])
+            .find(|m| blake3::hash(m).as_bytes()[0] & 0x10 != 0)
+            .unwrap();
+        for message in [top, [2; 36], std::array::from_fn(|i| i as u8)] {
+            let bits: [bool; 288] = std::array::from_fn(|i| message[i / 8] & (1 << (i % 8)) != 0);
+            let result =
+                CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(bits, 4096, |ctx, ids| {
+                    digest_wire(ctx, ids).to_wires_vec()
+                });
+            let mut bytes = *blake3::hash(&message).as_bytes();
+            bytes[0] &= 0x1f;
+            if message == [2; 36] {
+                assert_eq!(bytes[0], 0x0d);
+            }
+            let expected = NativeFr::from(BigUint::from_bytes_be(&bytes));
+            assert_eq!(result.output_value, Fr::to_bits(expected));
+            assert_eq!(result.output_value[253..], [false, false]);
+            if message == top {
+                assert!(result.output_value[252]);
+            }
+        }
+    }
+
+    #[test]
+    fn sp1_invalid_key_fails_before_hashing_or_decoding() {
+        for case in 0..4 {
+            let mut vk = test_key();
+            match case {
+                0 => vk.gamma_abc_g1.clear(),
+                1 => (), // The original key still expects two public inputs.
+                2 => {
+                    vk.gamma_abc_g1.truncate(2);
+                    vk.gamma_g2 = NativeG2::ZERO.into_affine();
+                }
+                _ => {
+                    vk.gamma_abc_g1.truncate(2);
+                    vk.delta_g2 = NativeG2::ZERO.into_affine();
+                }
+            }
+            let result = CircuitBuilder::streaming_execute::<_, _, bool>(
+                [false; 1824],
+                4096,
+                |ctx, wires| {
+                    assert_eq!(
+                        groth16_verify_compressed_over_raw_public_input(ctx, wires, &vk),
+                        Err(SynthesisError::MalformedVerifyingKey)
+                    );
+                    FALSE_WIRE
+                },
+            );
+            assert_eq!(result.gate_count.total_gate_count(), 0);
+        }
     }
 
     #[test]

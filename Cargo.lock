@@ -1100,6 +1100,7 @@ dependencies = [
  "rand_chacha",
  "serde",
  "serde_json",
+ "sha2",
  "tracing",
  "tracing-subscriber 0.3.23",
 ]

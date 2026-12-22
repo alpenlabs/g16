@@ -30,7 +30,7 @@ fn double_fq<M: CircuitMode<WireValue = bool>>(mode: M) -> (M, Vec<WireId>) {
 
 #[monoio::test]
 async fn bn254_doubling_gate_trace() {
-    let measured = crate::measure::run("bn254-fq-double", true).unwrap();
+    let measured = crate::measure::run("bn254-fq-double", true, false).unwrap();
     let (mut counter, outputs) = double_fq(FanoutCounter::new(FQ_BITS));
     let credits = counter.finish();
     assert_eq!(credits.len(), 4_317);

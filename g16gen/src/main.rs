@@ -18,9 +18,17 @@ use crate::circuit_args::{CompileTimeData, RunTimeData};
 
 #[derive(Debug)]
 enum Command {
-    Generate { conf: PathBuf },
-    WriteInputBits { conf: PathBuf },
-    Measure { target: String, exact: bool },
+    Generate {
+        conf: PathBuf,
+    },
+    WriteInputBits {
+        conf: PathBuf,
+    },
+    Measure {
+        target: String,
+        exact: bool,
+        allow_fixtures: bool,
+    },
     Help,
 }
 
@@ -28,18 +36,24 @@ fn parse_args() -> Command {
     let mut args: Vec<String> = std::env::args().collect();
 
     if args.get(1).is_some_and(|cmd| cmd == "measure") {
-        if let [_, _, flag, target] = args.as_slice()
+        if let [_, _, flag, target, options @ ..] = args.as_slice()
             && matches!(flag.as_str(), "--counts-only" | "--exact")
         {
             let target = target.trim();
-            if !target.is_empty() && !target.starts_with('-') {
+            let allow_fixtures = matches!(options, [opt] if opt == "--allow-fixtures");
+            if !target.is_empty()
+                && !target.starts_with('-')
+                && (options.is_empty() || (target == measure::SP1 && allow_fixtures))
+            {
                 return Command::Measure {
                     target: target.to_owned(),
                     exact: flag == "--exact",
+                    allow_fixtures,
                 };
             }
         }
         eprintln!("Usage: g16gen measure <--counts-only|--exact> <primitive|compile_time.json>");
+        eprintln!("       g16gen measure --counts-only bls12-381-sp1 --allow-fixtures");
         std::process::exit(2);
     }
 
@@ -92,6 +106,7 @@ fn print_help() {
     println!("EXAMPLES:");
     println!("    g16gen measure --exact bn254-fq-double");
     println!("    g16gen measure --counts-only bls12-381-fq-mul");
+    println!("    g16gen measure --counts-only bls12-381-sp1 --allow-fixtures");
     println!(
         "    g16gen generate example_config/compile_time.json             # Generate verifier circuit sp1 groth16 verifier"
     );
@@ -163,7 +178,11 @@ async fn main() {
             info!("Running write-input-bits command config on path {:?}", conf);
             run_write_input_bits(conf).await;
         }
-        Command::Measure { target, exact } => match measure::run(&target, exact) {
+        Command::Measure {
+            target,
+            exact,
+            allow_fixtures,
+        } => match measure::run(&target, exact, allow_fixtures) {
             Ok(report) => println!("{report}"),
             Err(error) => {
                 eprintln!("Cannot measure {target}: {error}");

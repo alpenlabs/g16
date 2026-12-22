@@ -162,6 +162,10 @@ fn invalid_measure_syntax_fails() {
         "measure --counts-only --exact bn254-fq-double",
         "measure --unknown bn254-fq-double",
         "measure --counts-only bn254-fq-double extra",
+        "measure --counts-only bn254-fq-double --allow-fixtures",
+        "measure --counts-only bls12-381-sp1",
+        "measure --exact bls12-381-sp1 --allow-fixtures",
+        "measure --counts-only bls12-381-sp1 --allow-fixtures extra",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_g16gen"))
             .args(args.split_whitespace())
