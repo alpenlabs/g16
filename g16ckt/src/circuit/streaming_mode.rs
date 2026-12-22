@@ -86,12 +86,14 @@ impl<M: CircuitMode> StreamingMode<M> {
             let meta = meta.build(meta_output_wires);
 
             // Seed with 1 to make each input externally readable once (result extraction).
-            let mut input_credits = vec![1; meta.get_input_len()];
+            let mut input_credits = vec![1u16; meta.get_input_len()];
 
             let mut instance =
                 meta.to_instance(&vec![1; meta_output_wires.len()], |index, credits| {
                     let rev_index = meta.get_input_len() - 1 - index;
-                    input_credits[rev_index] += credits.get();
+                    input_credits[rev_index] = input_credits[rev_index]
+                        .checked_add(credits.get())
+                        .expect("root input credit overflow");
                 });
 
             // Extend the credit stack with input remaining-use counters.

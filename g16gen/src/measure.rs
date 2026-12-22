@@ -17,6 +17,7 @@ use crate::circuit_args::{CompileTimeData, bls12_381};
 
 mod exact;
 mod fields;
+pub(crate) mod preflight;
 use exact::Exact;
 
 #[derive(Debug)]
@@ -26,6 +27,7 @@ struct Counter {
     and: u64,
     xor: u64,
     exact: Option<Box<Exact>>,
+    components: Option<Box<preflight::Components>>,
 }
 
 impl Counter {
@@ -36,6 +38,7 @@ impl Counter {
             and: 0,
             xor: 0,
             exact: None,
+            components: None,
         }
     }
 
@@ -73,13 +76,17 @@ impl CircuitMode for Counter {
     type WireValue = bool;
     type CiphertextAcc = ();
 
-    fn allocate_wire(&mut self, _: Credits) -> WireId {
+    fn allocate_wire(&mut self, credits: Credits) -> WireId {
         let id = self.ids;
         self.ids = self
             .ids
             .checked_add(1)
             .expect("normalized wire ID overflow");
-        WireId(usize::try_from(id).expect("wire ID exceeds usize"))
+        let wire = WireId(usize::try_from(id).expect("wire ID exceeds usize"));
+        if let Some(state) = &mut self.components {
+            state.allocate(wire, credits);
+        }
+        wire
     }
 
     fn evaluate_gate(&mut self, gate: &Gate) {
@@ -92,6 +99,10 @@ impl CircuitMode for Counter {
 
         // Mirror TranslationMode's temporary IDs and emission order, without packing IDs.
         let (a, b, out) = (gate.wire_a, gate.wire_b, gate.wire_c);
+        if let Some(state) = &mut self.components {
+            state.consume(a);
+            state.consume(b);
+        }
         match gate.gate_type {
             And => self.emit(AND, a, b, out),
             Xor => self.emit(XOR, a, b, out),
@@ -143,11 +154,50 @@ impl CircuitMode for Counter {
     fn true_value(&self) -> bool {
         true
     }
-    fn lookup_wire(&mut self, _: WireId) -> Option<bool> {
+    fn lookup_wire(&mut self, wire: WireId) -> Option<bool> {
+        if let Some(state) = &mut self.components {
+            state.consume(wire);
+        }
         Some(false)
     }
     fn feed_wire(&mut self, _: WireId, _: bool) {}
-    fn add_credits(&mut self, _: &[WireId], _: NonZero<Credits>) {}
+    fn add_credits(&mut self, wires: &[WireId], credits: NonZero<Credits>) {
+        if let Some(state) = &mut self.components {
+            for &wire in wires {
+                state.add(wire, credits);
+            }
+        }
+    }
+}
+
+fn pass<I: EncodeInput<Counter>>(
+    input: &I,
+    circuit: &impl Fn(&mut StreamingMode<Counter>, &I::WireRepr) -> Vec<WireId>,
+    mode: Counter,
+) -> (Counter, usize, Vec<WireId>) {
+    let (wires, meta) = ComponentMetaBuilder::new_with_input(input);
+    let primary = meta.get_input_len();
+    let mut meta = StreamingMode::MetadataPass(meta);
+    let outputs = circuit(&mut meta, &wires);
+    let (mut ctx, wires) = meta.to_root_ctx(mode, input, &outputs);
+    if ctx.get_mode().unwrap().components.is_some() {
+        // Match CircuitBuilder's seeded result-extraction reads.
+        for wire in I::collect_wire_ids(&wires) {
+            ctx.lookup_wire(wire).unwrap();
+        }
+    }
+    let outputs = circuit(&mut ctx, &wires);
+    let StreamingMode::ExecutionPass(mut ctx) = ctx else {
+        unreachable!()
+    };
+    if let Some(state) = &mut ctx.mode.components {
+        assert_eq!(ctx.mode.source, ctx.gate_count.total_gate_count());
+        for &id in &outputs {
+            state.consume(id);
+        }
+        assert!(state.is_empty(), "unconsumed component credits");
+    }
+    (ctx.mode, primary, outputs)
 }
 
 fn count<I: EncodeInput<Counter>>(
@@ -156,22 +206,15 @@ fn count<I: EncodeInput<Counter>>(
     circuit: impl Fn(&mut StreamingMode<Counter>, &I::WireRepr) -> Vec<WireId>,
 ) -> Result<Value, Box<dyn Error>> {
     let pass = |exact| {
-        let (wires, meta) = ComponentMetaBuilder::new_with_input(input);
-        let primary = meta.get_input_len();
-        let mut meta = StreamingMode::MetadataPass(meta);
-        let outputs = circuit(&mut meta, &wires);
-        let mode = Counter {
-            exact,
-            ..Counter::new()
-        };
-        let (mut ctx, wires) = meta.to_root_ctx(mode, input, &outputs);
-        let outputs = circuit(&mut ctx, &wires);
-        let StreamingMode::ExecutionPass(ctx) = ctx else {
-            unreachable!()
-        };
-        (ctx.mode, primary, outputs)
+        pass(
+            input,
+            &circuit,
+            Counter {
+                exact,
+                ..Counter::new()
+            },
+        )
     };
-
     let (mut counts, primary, outputs) = pass(exact.then(Box::<Exact>::default));
     let mut report = counts.report(primary, &outputs);
     if let Some(mut state) = counts.exact.take() {
@@ -237,14 +280,18 @@ fn sp1_fixture(
     ))
 }
 
+fn generator_hash() -> Result<blake3::Hash, Box<dyn Error>> {
+    let mut binary = blake3::Hasher::new();
+    binary.update_reader(fs::File::open(env::current_exe()?)?)?;
+    Ok(binary.finalize())
+}
+
 pub fn run(target: &str, exact: bool, allow_fixtures: bool) -> Result<Value, Box<dyn Error>> {
     if target == SP1 && (exact || !allow_fixtures) {
         return Err("use --counts-only bls12-381-sp1 --allow-fixtures".into());
     }
     let generator = if exact || target == SP1 {
-        let mut binary = blake3::Hasher::new();
-        binary.update_reader(fs::File::open(env::current_exe()?)?)?;
-        Some(binary.finalize())
+        Some(generator_hash()?)
     } else {
         None
     };

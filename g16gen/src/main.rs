@@ -24,6 +24,11 @@ enum Command {
     WriteInputBits {
         conf: PathBuf,
     },
+    Sp1 {
+        compile: Option<PathBuf>,
+        counts: PathBuf,
+    },
+    Sp1Inputs(PathBuf),
     Measure {
         target: String,
         exact: bool,
@@ -35,6 +40,48 @@ enum Command {
 fn parse_args() -> Command {
     let mut args: Vec<String> = std::env::args().collect();
 
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    match rest.as_slice() {
+        [
+            "write-input-bits",
+            "--bls12-381",
+            "--allow-fixtures",
+            runtime,
+        ] => return Command::Sp1Inputs(PathBuf::from(runtime)),
+        [
+            "generate",
+            "--bls12-381",
+            "--allow-fixtures",
+            compile,
+            counts,
+        ] => {
+            return Command::Sp1 {
+                compile: Some(PathBuf::from(compile)),
+                counts: PathBuf::from(counts),
+            };
+        }
+        [
+            "measure",
+            "--exact",
+            measure::SP1,
+            "--allow-fixtures",
+            counts,
+        ] => {
+            return Command::Sp1 {
+                compile: None,
+                counts: PathBuf::from(counts),
+            };
+        }
+        ["write-input-bits" | "generate", flags @ ..]
+            if flags.contains(&"--bls12-381") || flags.contains(&"--allow-fixtures") =>
+        {
+            eprintln!(
+                "Specify --bls12-381 --allow-fixtures followed by runtime JSON or compile-time JSON and counts JSON"
+            );
+            std::process::exit(2);
+        }
+        _ => (),
+    }
     if args.get(1).is_some_and(|cmd| cmd == "measure") {
         if let [_, _, flag, target, options @ ..] = args.as_slice()
             && matches!(flag.as_str(), "--counts-only" | "--exact")
@@ -106,7 +153,10 @@ fn print_help() {
     println!("EXAMPLES:");
     println!("    g16gen measure --exact bn254-fq-double");
     println!("    g16gen measure --counts-only bls12-381-fq-mul");
-    println!("    g16gen measure --counts-only bls12-381-sp1 --allow-fixtures");
+    println!("    g16gen measure --counts-only bls12-381-sp1 --allow-fixtures > counts.json");
+    println!("    g16gen measure --exact bls12-381-sp1 --allow-fixtures counts.json");
+    println!("    g16gen generate --bls12-381 --allow-fixtures compile_time.json counts.json");
+    println!("    g16gen write-input-bits --bls12-381 --allow-fixtures run_time.json");
     println!(
         "    g16gen generate example_config/compile_time.json             # Generate verifier circuit sp1 groth16 verifier"
     );
@@ -165,7 +215,7 @@ async fn run_write_input_bits(conf: PathBuf) {
 #[monoio::main]
 async fn main() {
     let command = parse_args();
-    if !matches!(command, Command::Measure { .. }) {
+    if !matches!(command, Command::Measure { .. } | Command::Sp1 { .. }) {
         tracing_subscriber::fmt::init();
     }
 
@@ -189,6 +239,27 @@ async fn main() {
                 std::process::exit(1);
             }
         },
+        Command::Sp1 { compile, counts } => {
+            match measure::preflight::run(compile.as_deref(), &counts).await {
+                Ok(report) => println!("{report}"),
+                Err(error) => {
+                    eprintln!("SP1 preflight failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Sp1Inputs(path) => {
+            let result = std::fs::File::open(path)
+                .map_err(Into::into)
+                .and_then(circuit_args::bls12_381::RunTimeData::from_json)
+                .and_then(|input| {
+                    passes::input_bits::write_bits(&input.to_bits()).map_err(Into::into)
+                });
+            if let Err(error) = result {
+                eprintln!("SP1 inputs failed: {error}");
+                std::process::exit(1);
+            }
+        }
         Command::Help => {
             print_help();
         }

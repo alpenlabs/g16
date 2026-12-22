@@ -62,13 +62,52 @@ g16gen measure --exact bn254-fq-double
 g16gen measure --exact bls12-381-fq12-mul-by-014-gamma
 ```
 
-All targets except `bls12-381-sp1` accept `--exact`. Run `--counts-only` first and check `estimated_fanout_bytes`. Exact mode traverses the circuit three times and needs a single fanout vector of that size, plus working memory. The example verifier and the three-pair BLS loop each need over 44 GiB for the vector alone. The composed pairing needs about 72 GiB.
+For targets other than `bls12-381-sp1`, run `--counts-only` first and check `estimated_fanout_bytes`. Exact mode traverses the circuit three times and needs a single fanout vector of that size, plus working memory. The example verifier and the three-pair BLS loop each need over 44 GiB for the vector alone. The composed pairing needs about 72 GiB.
 
 The JSON adds maximum gate fanout, peak scratch slots and fit checks for v5a credits and the runner's slot count. Component credits are a separate check and remain unknown (`null`). `generator_blake3` identifies the executable. `config_blake3` hashes the exact compile-time file bytes or the literal primitive name. Constant products also report `key_source_blake3`.
 
 Use `bn254-fq-` or `bls12-381-fq-` with `add`, `sub`, `double`, `neg`, `half`, `div6`, `mul`, `square`, `inverse`, `sqrt`, `mul-gamma` or `mul-delta`.
 
 Use `bls12-381-fq12-` with `mul`, `square`, `cyclotomic-square`, `inverse`, `conjugate`, `frobenius-1`, `frobenius-2`, `mul-by-014`, `mul-by-014-gamma` or `mul-by-014-delta`. See the [measurements and capacity estimate](measurements/README.md) for operation definitions, replay memory and instructions to reproduce the CSV.
+
+### BLS12-381 SP1 preflight and generation
+
+Use a locked release build and the pinned odd-popcount test key. The default
+commands below still select BN254. Each BLS command requires explicit fixture
+consent. Reserve a fresh directory for each exact measurement or generation.
+
+```sh
+g16gen measure --counts-only bls12-381-sp1 --allow-fixtures > counts.json
+g16gen measure --exact bls12-381-sp1 --allow-fixtures counts.json
+```
+
+The SP1 exact pass uses one byte per normalized ID plus a table for counts
+of 254 and above. It measures component credits independently during fanout,
+checks every ID, and replays the same ordered gates to measure scratch.
+It writes and verifies `credits.u24` in gate order (three bytes per emitted
+gate, about 77 GiB for this fixture). A previous build's counts can be
+used as a cross-check. The current binary recounts before allocating any
+fanout table and compares the ordered gate trace across all passes.
+
+To write a circuit in **another fresh directory**, pass the pinned compile-time
+JSON and counts from the same executable. Generation repeats the preflight,
+including all four capacity checks. It ignores BN254 caches and checks the
+gate trace and credit digest again during emission. The final `g16.ckt`
+appears only after the checksum, header and output IDs match. Allow space
+for both the credits and [v5a file](measurements/README.md).
+
+```sh
+g16gen generate --bls12-381 --allow-fixtures compile_time.json counts.json
+g16gen write-input-bits --bls12-381 --allow-fixtures run_time.json
+```
+
+The compile-time JSON holds byte arrays for `groth16_vk_bytes` (632-byte
+canonical key), `sp1_vkey_hash`, `exit_code`, `vk_root` and `proof_nonce`
+(each 32 bytes). The runtime JSON holds `raw_public_input` (36 bytes) and
+`groth16_proof` (192 compressed bytes). The 1,824 ASCII digits in `inputs.txt`
+encode the message followed by A, B and C, least-significant bit first within
+each byte. Writing inputs checks framing and points. The circuit checks
+proof acceptance.
 
 ### `generate [path_to_config_file]`
 
