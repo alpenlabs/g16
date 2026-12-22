@@ -4,23 +4,18 @@ use std::error::Error;
 
 use ark_groth16::{VerifyingKey, prepare_verifying_key};
 use g16ckt::{
-    FqWire as Bn,
     ark::{
         ark_serialize::CanonicalDeserialize,
         bls12_381::{Bls12_381, Fq2 as NativeFq2},
     },
     circuit::{FromWires, StreamingMode, WiresArity, WiresObject},
-    gadgets::{
-        bigint,
-        bls12_381::{Fq as Bls, Fq2, Fq12, G1Projective, G2Projective, pairing},
-    },
+    gadgets::bls12_381::{Fq as Bls, Fq2, Fq12, G1Projective, G2Projective, pairing},
 };
 use serde_json::{Value, json};
 
-use super::{CompileTimeData, Counter, count};
+use super::{Counter, count};
 
 type Report = Result<Value, Box<dyn Error>>;
-const BN: usize = Bn::ARITY;
 const BLS: usize = Bls::ARITY;
 
 fn unary<const N: usize, F: FromWires, O: WiresObject>(
@@ -103,45 +98,27 @@ fn pairing_product(target: &str, exact: bool) -> Report {
 // Sample the first prepared line. Fq scales x by the real part of c1.
 // The M-type sparse product uses all of c0 with variable, already scaled c1 and c4.
 fn line_product(target: &str, exact: bool) -> Report {
-    const CONFIG: &[u8] = include_bytes!("../../example_config/compile_time.json");
-    let gamma = target.ends_with("-gamma");
-    let (mut report, source) = if target.starts_with("bls12-381-") {
-        let vk = fixture_key()?;
-        let prepared = prepare_verifying_key(&vk);
-        let q = if gamma {
-            prepared.gamma_g2_neg_pc
-        } else {
-            prepared.delta_g2_neg_pc
-        };
-        assert_eq!(q.ell_coeffs.len(), 68);
-        let report = if target.starts_with("bls12-381-fq12-") {
-            let c0 = Fq2::as_montgomery(q.ell_coeffs[0].0);
-            sparse_line::<{ Fq12::ARITY + 2 * Fq2::ARITY }>(exact, Some(c0))?
-        } else {
-            let c = Bls::as_montgomery(q.ell_coeffs[0].1.c0);
-            unary::<BLS, _, _>(exact, |ctx, a| Bls::mul_by_constant_montgomery(ctx, a, &c))?
-        };
-        (report, KEY.as_slice())
+    let vk = fixture_key()?;
+    let prepared = prepare_verifying_key(&vk);
+    let q = if target.ends_with("-gamma") {
+        prepared.gamma_g2_neg_pc
     } else {
-        let input = serde_json::from_slice::<CompileTimeData>(CONFIG)?.into_compiletime_input();
-        let prepared = prepare_verifying_key(&input.vk);
-        let q = if gamma {
-            prepared.gamma_g2_neg_pc
-        } else {
-            prepared.delta_g2_neg_pc
-        };
-        let c = Bn::as_montgomery(q.ell_coeffs[0].1.c0);
-        (
-            unary::<BN, _, _>(exact, |ctx, a| Bn::mul_by_constant_montgomery(ctx, a, &c))?,
-            CONFIG,
-        )
+        prepared.delta_g2_neg_pc
     };
-    report["key_source_blake3"] = json!(blake3::hash(source).to_string());
+    assert_eq!(q.ell_coeffs.len(), 68);
+    let mut report = if target.starts_with("bls12-381-fq12-") {
+        let c0 = Fq2::as_montgomery(q.ell_coeffs[0].0);
+        sparse_line::<{ Fq12::ARITY + 2 * Fq2::ARITY }>(exact, Some(c0))?
+    } else {
+        let c = Bls::as_montgomery(q.ell_coeffs[0].1.c0);
+        unary::<BLS, _, _>(exact, |ctx, a| Bls::mul_by_constant_montgomery(ctx, a, &c))?
+    };
+    report["key_source_blake3"] = json!(blake3::hash(KEY).to_string());
     Ok(report)
 }
 
-pub(super) fn measure(target: &str, exact: bool) -> Result<Option<Value>, Box<dyn Error>> {
-    let report = match target {
+pub(super) fn measure(target: &str, exact: bool) -> Report {
+    match target {
         "bls12-381-g1-subgroup" => unary::<{ G1Projective::ARITY }, _, _>(
             exact,
             G1Projective::is_in_correct_subgroup_assuming_on_curve,
@@ -154,30 +131,16 @@ pub(super) fn measure(target: &str, exact: bool) -> Result<Option<Value>, Box<dy
             unary::<{ Fq12::ARITY }, _, _>(exact, final_exponentiation)
         }
         "bls12-381-miller-loop" | "bls12-381-pairing" => pairing_product(target, exact),
-        "bn254-fq-double" => unary::<BN, _, _>(exact, Bn::double),
         "bls12-381-fq-double" => unary::<BLS, _, _>(exact, Bls::double),
-        "bn254-fq-add" => binary::<{ 2 * BN }, _>(exact, Bn::add),
         "bls12-381-fq-add" => binary::<{ 2 * BLS }, _>(exact, Bls::add),
-        "bn254-fq-sub" => binary::<{ 2 * BN }, _>(exact, Bn::sub),
         "bls12-381-fq-sub" => binary::<{ 2 * BLS }, _>(exact, Bls::sub),
-        "bn254-fq-neg" => unary::<BN, _, _>(exact, Bn::neg),
         "bls12-381-fq-neg" => unary::<BLS, _, _>(exact, Bls::neg),
-        "bn254-fq-half" => unary::<BN, _, _>(exact, Bn::half),
         "bls12-381-fq-half" => unary::<BLS, _, _>(exact, Bls::half),
-        "bn254-fq-div6" => unary::<BN, _, _>(exact, Bn::div6),
         "bls12-381-fq-div6" => unary::<BLS, _, _>(exact, Bls::div6),
-        "bn254-fq-mul" => binary::<{ 2 * BN }, _>(exact, Bn::mul_montgomery),
         "bls12-381-fq-mul" => binary::<{ 2 * BLS }, _>(exact, Bls::mul_montgomery),
-        "bn254-fq-square" => unary::<BN, _, _>(exact, Bn::square_montgomery),
         "bls12-381-fq-square" => unary::<BLS, _, _>(exact, Bls::square_montgomery),
-        "bn254-fq-inverse" => unary::<BN, _, _>(exact, Bn::inverse_montgomery),
         "bls12-381-fq-inverse" => unary::<BLS, _, _>(exact, Bls::inverse_montgomery),
         // Only the validity bit is terminal. The candidate is consumed by its square.
-        "bn254-fq-sqrt" => unary::<BN, _, _>(exact, |ctx, a| {
-            let root = Bn::sqrt_montgomery(ctx, a);
-            let square = Bn::square_montgomery(ctx, &root);
-            bigint::equal(ctx, &square.0, &a.0)
-        }),
         "bls12-381-fq-sqrt" => unary::<BLS, _, _>(exact, |ctx, a| Bls::sqrt_montgomery(ctx, a).1),
         "bls12-381-fq12-mul" => binary::<{ 2 * Fq12::ARITY }, _>(exact, Fq12::mul_montgomery),
         "bls12-381-fq12-square" => unary::<{ Fq12::ARITY }, _, _>(exact, Fq12::square_montgomery),
@@ -196,13 +159,10 @@ pub(super) fn measure(target: &str, exact: bool) -> Result<Option<Value>, Box<dy
             unary::<{ Fq12::ARITY }, _, _>(exact, |ctx, a| Fq12::frobenius_montgomery(ctx, a, 2))
         }
         "bls12-381-fq12-mul-by-014" => sparse_line::<{ Fq12::ARITY + 3 * Fq2::ARITY }>(exact, None),
-        "bn254-fq-mul-gamma"
-        | "bn254-fq-mul-delta"
-        | "bls12-381-fq-mul-gamma"
+        "bls12-381-fq-mul-gamma"
         | "bls12-381-fq-mul-delta"
         | "bls12-381-fq12-mul-by-014-gamma"
         | "bls12-381-fq12-mul-by-014-delta" => line_product(target, exact),
-        _ => return Ok(None),
-    };
-    Ok(Some(report?))
+        _ => Err(format!("unknown measurement target {target}").into()),
+    }
 }

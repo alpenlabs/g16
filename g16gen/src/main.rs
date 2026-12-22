@@ -4,30 +4,13 @@ use std::{
     path::PathBuf,
 };
 
-use g16ckt::{WireId, circuit::CircuitInput, gadgets::groth16::Groth16VerifyCompressedRawInput};
-use tracing::info;
-
-mod cache;
 mod circuit_args;
 mod measure;
 mod modes;
 mod passes;
 
-use cache::{save_cache, try_load_cache};
-use passes::{
-    credits::run_credits_pass, input_bits::write_input_bits, translation::run_translation_pass,
-};
-
-use crate::circuit_args::{CompileTimeData, RunTimeData};
-
 #[derive(Debug)]
 enum Command {
-    Generate {
-        conf: PathBuf,
-    },
-    WriteInputBits {
-        conf: PathBuf,
-    },
     Sp1 {
         compile: Option<PathBuf>,
         counts: PathBuf,
@@ -49,10 +32,6 @@ fn parse_args() -> Command {
     match rest.as_slice() {
         ["sp1-config", "--allow-fixtures", paths @ ..] if matches!(paths.len(), 3 | 5) => {
             return Command::Sp1Config(paths.iter().map(PathBuf::from).collect());
-        }
-        ["generate", "--bn254", path] => return Command::Generate { conf: path.into() },
-        ["write-input-bits", "--bn254", path] => {
-            return Command::WriteInputBits { conf: path.into() };
         }
         ["write-input-bits", "--allow-fixtures", runtime]
         | [
@@ -87,9 +66,7 @@ fn parse_args() -> Command {
             };
         }
         ["write-input-bits" | "generate" | "sp1-config", ..] => {
-            eprintln!(
-                "Expected BLS --allow-fixtures and input paths or explicit --bn254. See g16gen help."
-            );
+            eprintln!("Expected --allow-fixtures and input paths. See g16gen help.");
             std::process::exit(2);
         }
         _ => (),
@@ -111,7 +88,7 @@ fn parse_args() -> Command {
                 };
             }
         }
-        eprintln!("Usage: g16gen measure <--counts-only|--exact> <primitive|compile_time.json>");
+        eprintln!("Usage: g16gen measure <--counts-only|--exact> <target>");
         eprintln!("       g16gen measure --counts-only bls12-381-sp1 --allow-fixtures");
         std::process::exit(2);
     }
@@ -165,74 +142,19 @@ fn print_help() {
     );
     println!("    write-input-bits --allow-fixtures RUNTIME   Extract BLS proof input bits");
     println!("    generate --allow-fixtures COMPILE COUNTS    Check capacity and write g16.ckt");
+    println!("    measure --counts-only <target>    Count gates and IDs without writing a circuit");
     println!(
-        "    measure --counts-only <primitive|compile_time.json>    Count gates and IDs without writing a circuit"
-    );
-    println!(
-        "    measure --exact <primitive|compile_time.json>          Replay fanout and scratch use (4 bytes per ID)"
+        "    measure --exact <target>          Replay fanout and scratch use (4 bytes per ID)"
     );
     println!("    help                   Print this help message");
     println!();
     println!("EXAMPLES:");
-    println!("    g16gen measure --exact bn254-fq-double");
+    println!("    g16gen measure --exact bls12-381-fq-double");
     println!("    g16gen measure --counts-only bls12-381-fq-mul");
     println!("    g16gen measure --counts-only bls12-381-sp1 --allow-fixtures > counts.json");
     println!("    g16gen measure --exact bls12-381-sp1 --allow-fixtures counts.json");
     println!("    g16gen generate --allow-fixtures compile_time.json counts.json");
     println!("    g16gen write-input-bits --allow-fixtures run_time.json");
-    println!(
-        "    g16gen generate --bn254 example_config/compile_time.json             # Generate verifier circuit sp1 groth16 verifier"
-    );
-    println!(
-        "    g16gen write-input-bits --bn254 example_config/run_time.json     # Extract input bits for a specific proof"
-    );
-}
-
-async fn run_generate(conf: PathBuf) {
-    let parsed_data = CompileTimeData::parse(conf).expect("expect data is parsed");
-    let inputs = parsed_data.into_compiletime_input();
-
-    let input_wires = inputs.allocate(|| WireId(0)); // Dummy wire generator
-    let primary_input_count = Groth16VerifyCompressedRawInput::collect_wire_ids(&input_wires).len();
-    println!("Primary input count: {}", primary_input_count);
-
-    // Try to load credits and output wires from cache, or compute them
-    let (credits, output_wires) = if let Some((credits, output_wires)) = try_load_cache() {
-        info!("Loaded credits and output wires from cache");
-        (credits, output_wires)
-    } else {
-        info!("Running credits pass...");
-        let (credits, output_wires) = run_credits_pass(&inputs, primary_input_count);
-
-        if let Err(e) = save_cache(&credits, &output_wires) {
-            eprintln!("Warning: Failed to save cache: {}", e);
-        } else {
-            info!("Saved credits and output wires to cache");
-        }
-
-        (credits, output_wires)
-    };
-
-    // Run translation pass
-    info!("Running translation pass...");
-    run_translation_pass(&inputs, primary_input_count, credits, output_wires).await;
-    info!("Circuit generation complete!");
-}
-
-async fn run_write_input_bits(conf: PathBuf) {
-    let parsed_data = RunTimeData::parse(conf).expect("expect data is parsed");
-    let inputs = parsed_data.into_runtime_input();
-
-    let input_wires = inputs.allocate(|| WireId(0)); // Dummy wire generator
-    let primary_input_count = Groth16VerifyCompressedRawInput::collect_wire_ids(&input_wires).len();
-    println!("Primary input count: {}", primary_input_count);
-
-    info!("Writing input bits to file...");
-    if let Err(e) = write_input_bits(&inputs) {
-        eprintln!("Error writing input bits: {}", e);
-        std::process::exit(1);
-    }
-    info!("Input bits written successfully!");
 }
 
 #[monoio::main]
@@ -243,14 +165,6 @@ async fn main() {
     }
 
     match command {
-        Command::Generate { conf } => {
-            info!("Running generate command with config on path {:?}", conf);
-            run_generate(conf).await;
-        }
-        Command::WriteInputBits { conf } => {
-            info!("Running write-input-bits command config on path {:?}", conf);
-            run_write_input_bits(conf).await;
-        }
         Command::Measure {
             target,
             exact,

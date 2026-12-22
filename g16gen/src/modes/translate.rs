@@ -1,22 +1,28 @@
-use std::{num::NonZero, path::PathBuf, str::FromStr};
+use std::path::PathBuf;
 
-use ckt_fmtv5_types::{
-    GateType,
-    v5::{
-        self,
-        a::{GateV5a, writer::CircuitWriterV5a},
-    },
-};
-use ckt_lvl::types::CompactWireId;
+use ckt_fmtv5_types::v5::a::{GateV5a, writer::CircuitWriterV5a};
 use cynosure::site_d::ringbuf::{Producer, RingBuf};
-use g16ckt::{
-    Gate as SourceGate, GateType as SourceGateType, WireId, circuit::CircuitMode,
-    storage::Credits as SourceCredits,
-};
-use indicatif::ProgressBar;
+use g16ckt::WireId;
 use kanal::{Sender, bounded_async};
 use monoio::{FusionDriver, RuntimeBuilder, select};
 
+// Keep the dense translator as an independent test oracle for small circuits.
+// The verifier uses bounded replay and streams credits to the same GateWriter.
+#[cfg(test)]
+use ckt_fmtv5_types::{GateType, v5};
+#[cfg(test)]
+use ckt_lvl::types::CompactWireId;
+#[cfg(test)]
+use g16ckt::{
+    Gate as SourceGate, GateType as SourceGateType, circuit::CircuitMode,
+    storage::Credits as SourceCredits,
+};
+#[cfg(test)]
+use indicatif::ProgressBar;
+#[cfg(test)]
+use std::{num::NonZero, str::FromStr};
+
+#[cfg(test)]
 pub struct TranslationMode {
     creds: Vec<u32>,
     next_normalized_id: u64,
@@ -34,6 +40,7 @@ pub(crate) struct GateWriter {
     writer_handle: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for TranslationMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TranslationMode")
@@ -42,6 +49,7 @@ impl std::fmt::Debug for TranslationMode {
     }
 }
 
+#[cfg(test)]
 impl CircuitMode for TranslationMode {
     type WireValue = bool; // We don't store values, just translate
     type CiphertextAcc = ();
@@ -139,6 +147,7 @@ impl GateWriter {
     }
 }
 
+#[cfg(test)]
 impl TranslationMode {
     pub async fn new(
         creds: Vec<u32>,

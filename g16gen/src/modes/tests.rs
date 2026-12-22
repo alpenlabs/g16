@@ -1,39 +1,41 @@
 use std::{env, fs};
 
-use ark_bn254::Fq;
 use ckt_fmtv5_types::{
     GateType,
     v5::a::reader::{CircuitReaderV5a, verify_v5a_checksum},
 };
 use g16ckt::{
     FqWire, WireId,
-    circuit::{CircuitMode, FromWires, StreamingMode, component_meta::ComponentMetaBuilder},
+    ark::Fq,
+    circuit::{
+        CircuitMode, FromWires, StreamingMode, WiresObject, component_meta::ComponentMetaBuilder,
+    },
 };
 
 use super::{fanout_ctr::FanoutCounter, translate::TranslationMode};
 
-const FQ_BITS: usize = 254;
+const FQ_BITS: usize = FqWire::N_BITS;
 
 fn double_fq<M: CircuitMode<WireValue = bool>>(mode: M) -> (M, Vec<WireId>) {
     let input = [false; FQ_BITS];
     let (bits, meta) = ComponentMetaBuilder::new_with_input(&input);
     let mut meta = StreamingMode::MetadataPass(meta);
     let out = FqWire::double(&mut meta, &FqWire::from_wires(&bits).unwrap());
-    let (mut ctx, bits) = meta.to_root_ctx(mode, &input, &out.bits);
+    let (mut ctx, bits) = meta.to_root_ctx(mode, &input, &out.to_wires_vec());
     let out = FqWire::double(&mut ctx, &FqWire::from_wires(&bits).unwrap());
     let StreamingMode::ExecutionPass(ctx) = ctx else {
         unreachable!()
     };
-    assert_eq!(ctx.gate_count.total_gate_count(), 2_031);
-    (ctx.mode, out.0.bits)
+    assert_eq!(ctx.gate_count.total_gate_count(), 1_906);
+    (ctx.mode, out.to_wires_vec())
 }
 
 #[monoio::test]
-async fn bn254_doubling_gate_trace() {
-    let measured = crate::measure::run("bn254-fq-double", true, false).unwrap();
+async fn bls_doubling_gate_trace() {
+    let measured = crate::measure::run("bls12-381-fq-double", true, false).unwrap();
     let (mut counter, outputs) = double_fq(FanoutCounter::new(FQ_BITS));
     let credits = counter.finish();
-    assert_eq!(credits.len(), 4_317);
+    assert_eq!(credits.len(), 4_647);
     assert_eq!(measured["max_fanout"], *credits.iter().max().unwrap());
     let mut wires = vec![false; credits.len()];
 
@@ -86,14 +88,14 @@ async fn bn254_doubling_gate_trace() {
 
     assert_eq!(translated, outputs);
     assert_eq!(actual, FqWire::to_bits(x + x));
-    assert_eq!((header.and_gates, header.xor_gates), (1_269, 2_792));
+    assert_eq!((header.and_gates, header.xor_gates), (1_524, 2_740));
     // The 36-bit v5a checksum pins the ordered gates, wire IDs, credits and output order.
     assert_eq!(
         header.checksum,
         [
-            0x50, 0x27, 0xa3, 0xbe, 0xf8, 0x80, 0xa1, 0xca, 0x05, 0x26, 0x08, 0x7d, 0xf0, 0x99,
-            0x93, 0x48, 0x54, 0x7a, 0x37, 0x29, 0xed, 0x4c, 0x20, 0x4a, 0x66, 0xb2, 0xf5, 0xb0,
-            0xa5, 0x31, 0xbd, 0x65,
+            0x82, 0x3e, 0x2f, 0xf9, 0xe2, 0x69, 0xb2, 0x20, 0xbc, 0xa7, 0xb5, 0x5e, 0x40, 0x80,
+            0x9f, 0xd0, 0xda, 0xe4, 0x2e, 0xa2, 0x6e, 0xcf, 0x78, 0x5c, 0x5a, 0x89, 0x99, 0x3d,
+            0x05, 0xad, 0x18, 0x06
         ]
     );
 }

@@ -3,7 +3,6 @@ mod manifest;
 use std::{fs::File, io::Read, path::Path};
 
 use anyhow::{Result, bail, ensure};
-use ckt_fmtv5_types::v5::c::{ReaderV5c, verify_v5c_checksum};
 
 #[monoio::main]
 async fn main() {
@@ -16,41 +15,26 @@ async fn main() {
 
 async fn verify(args: &[String]) -> Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let (path, key, expected) = match args.as_slice() {
-        ["--bn254", path, key] => (*path, *key, None),
-        ["--allow-fixtures", "--expected-manifest", digest, path, key] => {
-            (*path, *key, Some(blake3::Hash::from_hex(digest)?))
-        }
-        _ => bail!(
-            "usage: verify <--allow-fixtures --expected-manifest HEX | --bn254> v5c.ckt vkey.bin"
-        ),
+    let ["--allow-fixtures", "--expected-manifest", digest, path, key] = args.as_slice() else {
+        bail!("usage: verify --allow-fixtures --expected-manifest HEX v5c.ckt vkey.bin");
     };
+    let expected = blake3::Hash::from_hex(digest)?;
     let mut program = Vec::new();
     File::open(key)?.take(33).read_to_end(&mut program)?;
     ensure!(program.len() == 32, "expected a 32-byte program key");
-    if let Some(expected) = expected {
-        let path = Path::new(path);
-        let mut bytes = Vec::new();
-        File::open(path.with_file_name(manifest::NAME))?
-            .take(4097)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= 4096 && blake3::hash(&bytes) == expected,
-            "unexpected manifest"
-        );
-        ensure!(
-            bytes == manifest::checked(path, &program, None).await?,
-            "manifest mismatch"
-        );
-    } else {
-        let reader = ReaderV5c::open(path)?;
-        ensure!(
-            reader.header().primary_inputs == 1312 && reader.header().memo == program.as_slice(),
-            "expected BN254 layout and matching program key"
-        );
-        drop(reader);
-        ensure!(verify_v5c_checksum(path).await?, "v5c checksum mismatch");
-    }
+    let path = Path::new(path);
+    let mut bytes = Vec::new();
+    File::open(path.with_file_name(manifest::NAME))?
+        .take(4097)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 4096 && blake3::hash(&bytes) == expected,
+        "unexpected manifest"
+    );
+    ensure!(
+        bytes == manifest::checked(path, &program, None).await?,
+        "manifest mismatch"
+    );
     Ok(())
 }
 
@@ -59,7 +43,7 @@ mod tests {
     use super::*;
     use ckt_fmtv5_types::{
         GateType,
-        v5::c::{GateV5c, WriterV5c},
+        v5::c::{GateV5c, WriterV5c, verify_v5c_checksum},
     };
     use std::fs;
 
@@ -92,8 +76,6 @@ mod tests {
         ];
         verify(&args).await.unwrap();
         assert!(verify(&args[1..]).await.is_err());
-        let bn = ["--bn254".into(), args[3].clone(), args[4].clone()];
-        assert!(verify(&bn).await.is_err());
         fs::write(&key, [0; 32]).unwrap();
         assert!(verify(&args).await.is_err());
         fs::write(&key, memo).unwrap();

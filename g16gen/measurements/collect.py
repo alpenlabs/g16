@@ -20,9 +20,8 @@ COUNTS_ONLY = {
 def targets():
     """Yield name, input width, output width and leading inputs passed through."""
     for op in "double add sub neg half div6 mul square mul-gamma mul-delta inverse sqrt".split():
-        for curve, width in [("bn254", 254), ("bls12-381", 381)]:
-            inputs = 2 * width if op in ("add", "sub", "mul") else width
-            yield f"{curve}-fq-{op}", inputs, 1 if op == "sqrt" else width, 0
+        inputs = 762 if op in ("add", "sub", "mul") else 381
+        yield f"bls12-381-fq-{op}", inputs, 1 if op == "sqrt" else 381, 0
     for op, inputs, passed in [
         ("mul", 9144, 0),
         ("square", 4572, 0),

@@ -95,11 +95,7 @@ pub fn cleanup_intermediates(run: &RunDir, keep: bool) -> Result<()> {
         return Ok(());
     }
     let _ = fs::remove_file(run.v5a_ckt());
-    // g16gen writes these to its cwd (= run dir); they can be tens of GB and
-    // are not reused across runs.
     let _ = fs::remove_file(run.root.join("credits.u24"));
-    let _ = fs::remove_file(run.root.join("fanout.cache"));
-    let _ = fs::remove_file(run.root.join("outputs.cache"));
     Ok(())
 }
 

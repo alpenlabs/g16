@@ -27,31 +27,6 @@ impl OffCircuitParam for BigUint {
     }
 }
 
-// Field elements
-impl OffCircuitParam for ark_bn254::Fq {
-    fn to_key_bytes(&self) -> Vec<u8> {
-        use ark_ff::{BigInteger, PrimeField};
-        self.into_bigint().to_bytes_le()
-    }
-}
-
-impl OffCircuitParam for ark_bn254::Fr {
-    fn to_key_bytes(&self) -> Vec<u8> {
-        use ark_ff::{BigInteger, PrimeField};
-        self.into_bigint().to_bytes_le()
-    }
-}
-
-impl OffCircuitParam for ark_bn254::Fq2 {
-    fn to_key_bytes(&self) -> Vec<u8> {
-        use ark_ff::{BigInteger, PrimeField};
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&self.c0.into_bigint().to_bytes_le());
-        bytes.extend_from_slice(&self.c1.into_bigint().to_bytes_le());
-        bytes
-    }
-}
-
 // Generic implementation for Projective points
 // Works for both G1 and G2 since they have different coordinate representations
 impl<P: ark_ec::short_weierstrass::SWCurveConfig> OffCircuitParam
@@ -66,75 +41,6 @@ impl<P: ark_ec::short_weierstrass::SWCurveConfig> OffCircuitParam
             let size = std::mem::size_of_val(self);
             std::slice::from_raw_parts(ptr, size).to_vec()
         }
-    }
-}
-
-impl OffCircuitParam for ark_bn254::G2Affine {
-    fn to_key_bytes(&self) -> Vec<u8> {
-        use ark_ff::{BigInteger, PrimeField};
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&self.x.c0.into_bigint().to_bytes_le());
-        bytes.extend_from_slice(&self.x.c1.into_bigint().to_bytes_le());
-        bytes.extend_from_slice(&self.y.c0.into_bigint().to_bytes_le());
-        bytes.extend_from_slice(&self.y.c1.into_bigint().to_bytes_le());
-        bytes.push(if self.infinity { 1 } else { 0 });
-        bytes
-    }
-}
-
-// Groth16 verifying key
-impl OffCircuitParam for ark_groth16::VerifyingKey<ark_bn254::Bn254> {
-    fn to_key_bytes(&self) -> Vec<u8> {
-        use ark_ec::AffineRepr;
-        use ark_ff::{BigInteger, PrimeField};
-
-        let mut bytes = Vec::new();
-
-        // Alpha G1
-        bytes.push(if self.alpha_g1.is_zero() { 1 } else { 0 });
-        if !self.alpha_g1.is_zero() {
-            bytes.extend_from_slice(&self.alpha_g1.x.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.alpha_g1.y.into_bigint().to_bytes_le());
-        }
-
-        // Beta G2
-        bytes.push(if self.beta_g2.is_zero() { 1 } else { 0 });
-        if !self.beta_g2.is_zero() {
-            bytes.extend_from_slice(&self.beta_g2.x.c0.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.beta_g2.x.c1.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.beta_g2.y.c0.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.beta_g2.y.c1.into_bigint().to_bytes_le());
-        }
-
-        // Gamma G2
-        bytes.push(if self.gamma_g2.is_zero() { 1 } else { 0 });
-        if !self.gamma_g2.is_zero() {
-            bytes.extend_from_slice(&self.gamma_g2.x.c0.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.gamma_g2.x.c1.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.gamma_g2.y.c0.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.gamma_g2.y.c1.into_bigint().to_bytes_le());
-        }
-
-        // Delta G2
-        bytes.push(if self.delta_g2.is_zero() { 1 } else { 0 });
-        if !self.delta_g2.is_zero() {
-            bytes.extend_from_slice(&self.delta_g2.x.c0.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.delta_g2.x.c1.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.delta_g2.y.c0.into_bigint().to_bytes_le());
-            bytes.extend_from_slice(&self.delta_g2.y.c1.into_bigint().to_bytes_le());
-        }
-
-        // Gamma ABC G1 (vector of points)
-        bytes.extend_from_slice(&self.gamma_abc_g1.len().to_le_bytes());
-        for point in &self.gamma_abc_g1 {
-            bytes.push(if point.is_zero() { 1 } else { 0 });
-            if !point.is_zero() {
-                bytes.extend_from_slice(&point.x.into_bigint().to_bytes_le());
-                bytes.extend_from_slice(&point.y.into_bigint().to_bytes_le());
-            }
-        }
-
-        bytes
     }
 }
 

@@ -1,12 +1,14 @@
-# verify - Check a circuit file against an SP1 key
+# Verify a BLS12-381 circuit artifact
 
-This tool takes a circuit file and checks it against a supplied SP1 verification key.
+Run the verifier from the workspace root with an independently reproduced
+manifest digest, the retained v5c file and the 32-byte SP1 program key hash.
 
-Given a `v5c` circuit file and SP1 verification key, it:
-- Checks that the supplied key matches the key embedded into the circuit file header
-- Validates the circuit file checksum
-
-To use from the `g16` workspace:
 ```sh
-cargo run -p verify --release -- /path/to/circuit.v5c /path/to/sp1_vk.bin
+cargo run --locked --release -p verify -- --allow-fixtures --expected-manifest "$EXPECTED" \
+  "$OUT/runs/latest/v5c.ckt" "$OUT/program.bin"
 ```
+
+Only the pinned development fixture is enabled. The verifier checks the
+manifest, circuit dimensions, program memo, output slot, checksum and
+whole-file digest. See the [pipeline guide](../pipeline/README.md#reproduce-and-execute-the-fixture)
+to reproduce the manifest and execute the six proof cases.
