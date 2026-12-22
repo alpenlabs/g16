@@ -4,3 +4,6 @@
 fanout.cache
 outputs.cache
 *.ckt
+credits.u24
+*.ckt.partial
+/pipeline-runs/

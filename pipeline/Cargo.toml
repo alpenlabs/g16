@@ -8,6 +8,7 @@ name = "g16-pipeline"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = "1.8"
 sp1-verifier = { version = "=6.9.0", features = ["ark"] }
 
 ckt-fmtv5-types = { git = "https://github.com/alpenlabs/ckt", branch = "integration/bls12-381", features = ["v5"] }

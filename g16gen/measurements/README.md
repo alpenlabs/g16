@@ -24,9 +24,12 @@ It replaces the entire projection below for this guest.
 
 The count leaves 41,166,310,369 IDs free in the 36-bit format. Using the
 packing formulas below gives 426.61 GiB for v5a and 311.14 GiB for v5c.
-Dense fanout alone would need 102.64 GiB of RAM. Gate fanout, component
-credits and scratch usage still need exact preflight before generation.
-No circuit files were written.
+Dense fanout alone would need 102.64 GiB of RAM. A separate bounded
+preflight for this configuration measured 1,755,648 maximum gate credits,
+2,167 maximum component credits and 27,861,384 peak scratch slots. It
+took 3,371.5 seconds and 30.40 GiB peak RSS. The 76.98 GiB credit file
+passed full readback. No circuit files were written. Each new generation
+must repeat preflight and check the actual v5c scratch count.
 
 The Rust 1.91.0 release run reported these BLAKE3 identities. The executable
 hash can differ across builds.
@@ -35,7 +38,8 @@ hash can differ across builds.
 |---|---|
 | Canonical compile-time JSON | `e558f072656ac2b7dc7d67704123db964df0b93db10d00ac875e0a858cfb4b53` |
 | Canonical runtime JSON for M | `573bbba64077fd3b5f37b68dc4683a8e1c481adcb837d7a78463b388d365e3a8` |
-| Generator | `3e0e829bf3278ae20b043dca9c6a830fc661711f941fd698ac0f0e3b46fb5a87` |
+| Preflight executable | `b1910175265e71ebf8306735b1fb5eb9259b9873943e8eac0bca7297ecddb0c3` |
+| Counts-only executable | `3e0e829bf3278ae20b043dca9c6a830fc661711f941fd698ac0f0e3b46fb5a87` |
 
 Use a separate command for all twelve long streaming checks. They
 cover both valid proofs, both cross-pairings, an even message, negated

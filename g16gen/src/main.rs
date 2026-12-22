@@ -1,4 +1,8 @@
-use std::path::PathBuf;
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::PathBuf,
+};
 
 use g16ckt::{WireId, circuit::CircuitInput, gadgets::groth16::Groth16VerifyCompressedRawInput};
 use tracing::info;
@@ -29,6 +33,7 @@ enum Command {
         counts: PathBuf,
     },
     Sp1Inputs(PathBuf),
+    Sp1Config(Vec<PathBuf>),
     Measure {
         target: String,
         exact: bool,
@@ -38,17 +43,26 @@ enum Command {
 }
 
 fn parse_args() -> Command {
-    let mut args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().collect();
 
     let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
     match rest.as_slice() {
-        [
+        ["sp1-config", "--allow-fixtures", paths @ ..] if matches!(paths.len(), 3 | 5) => {
+            return Command::Sp1Config(paths.iter().map(PathBuf::from).collect());
+        }
+        ["generate", "--bn254", path] => return Command::Generate { conf: path.into() },
+        ["write-input-bits", "--bn254", path] => {
+            return Command::WriteInputBits { conf: path.into() };
+        }
+        ["write-input-bits", "--allow-fixtures", runtime]
+        | [
             "write-input-bits",
             "--bls12-381",
             "--allow-fixtures",
             runtime,
         ] => return Command::Sp1Inputs(PathBuf::from(runtime)),
-        [
+        ["generate", "--allow-fixtures", compile, counts]
+        | [
             "generate",
             "--bls12-381",
             "--allow-fixtures",
@@ -72,11 +86,9 @@ fn parse_args() -> Command {
                 counts: PathBuf::from(counts),
             };
         }
-        ["write-input-bits" | "generate", flags @ ..]
-            if flags.contains(&"--bls12-381") || flags.contains(&"--allow-fixtures") =>
-        {
+        ["write-input-bits" | "generate" | "sp1-config", ..] => {
             eprintln!(
-                "Specify --bls12-381 --allow-fixtures followed by runtime JSON or compile-time JSON and counts JSON"
+                "Expected BLS --allow-fixtures and input paths or explicit --bn254. See g16gen help."
             );
             std::process::exit(2);
         }
@@ -104,26 +116,39 @@ fn parse_args() -> Command {
         std::process::exit(2);
     }
 
-    if args.len() != 3 {
-        eprintln!("Unexpected count of arguments; Expected in the form g16gen <COMMAND> [OPTIONS]");
-        args = vec![String::from("g16gen"), String::from("help")];
-    }
+    Command::Help
+}
 
-    match args[1].as_str() {
-        "generate" => {
-            let path_to_conf = PathBuf::from(args[2].trim());
-            Command::Generate { conf: path_to_conf }
-        }
-        "write-input-bits" => {
-            let path_to_conf = PathBuf::from(args[2].trim());
-            Command::WriteInputBits { conf: path_to_conf }
-        }
-        "help" | "--help" | "-h" => Command::Help,
-        _ => {
-            eprintln!("Unknown command: {}", args[1]);
-            Command::Help
-        }
+// Preserve the original wrapper key for the trust check. Optional SDK inputs
+// are verified before exporting the compressed runtime representation.
+fn export_config(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>> {
+    let read = |path: &PathBuf, size: usize| -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(size as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let params = circuit_args::bls12_381::CompileTimeData::from_gnark(
+        &read(&paths[1], 732)?,
+        &read(&paths[0], 32)?,
+        &read(&paths[2], 32)?,
+        true,
+    )?;
+    let runtime = if paths.len() == 5 {
+        Some(
+            params
+                .import(&read(&paths[3], 484)?, &read(&paths[4], 36)?)?
+                .to_json()?,
+        )
+    } else {
+        None
+    };
+    File::create_new("compile_time.json")?.write_all(&params.to_json()?)?;
+    if let Some(runtime) = runtime {
+        File::create_new("run_time.json")?.write_all(&runtime)?;
     }
+    Ok(())
 }
 
 fn print_help() {
@@ -136,12 +161,10 @@ fn print_help() {
     println!();
     println!("COMMANDS:");
     println!(
-        "    generate path_to_compile_time_config           Generate boolean circuit file encoding Groth16 verifier"
+        "    sp1-config --allow-fixtures PROGRAM KEY ROOT [PROOF VALUES]  Export checked BLS config files"
     );
-    println!(
-        "    write-input-bits path_to_run_time_config       Extract boolean input bits for a specific Groth16 proof"
-    );
-    println!("                           (outputs bits to inputs.txt)");
+    println!("    write-input-bits --allow-fixtures RUNTIME   Extract BLS proof input bits");
+    println!("    generate --allow-fixtures COMPILE COUNTS    Check capacity and write g16.ckt");
     println!(
         "    measure --counts-only <primitive|compile_time.json>    Count gates and IDs without writing a circuit"
     );
@@ -155,13 +178,13 @@ fn print_help() {
     println!("    g16gen measure --counts-only bls12-381-fq-mul");
     println!("    g16gen measure --counts-only bls12-381-sp1 --allow-fixtures > counts.json");
     println!("    g16gen measure --exact bls12-381-sp1 --allow-fixtures counts.json");
-    println!("    g16gen generate --bls12-381 --allow-fixtures compile_time.json counts.json");
-    println!("    g16gen write-input-bits --bls12-381 --allow-fixtures run_time.json");
+    println!("    g16gen generate --allow-fixtures compile_time.json counts.json");
+    println!("    g16gen write-input-bits --allow-fixtures run_time.json");
     println!(
-        "    g16gen generate example_config/compile_time.json             # Generate verifier circuit sp1 groth16 verifier"
+        "    g16gen generate --bn254 example_config/compile_time.json             # Generate verifier circuit sp1 groth16 verifier"
     );
     println!(
-        "    g16gen write-input-bits example_config/run_time.json     # Extract input bits for a specific proof"
+        "    g16gen write-input-bits --bn254 example_config/run_time.json     # Extract input bits for a specific proof"
     );
 }
 
@@ -246,6 +269,12 @@ async fn main() {
                     eprintln!("SP1 preflight failed: {error}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Command::Sp1Config(paths) => {
+            if let Err(error) = export_config(&paths) {
+                eprintln!("SP1 config failed: {error}");
+                std::process::exit(1);
             }
         }
         Command::Sp1Inputs(path) => {
