@@ -4,7 +4,7 @@ A tool for generating boolean circuits that encode a Groth16 proof verifier, and
 
 ## Overview
 
-`g16gen` generates a **boolean circuit** that encodes the logic of a **Groth16 proof verifier**. The circuit consists of boolean gates (AND, XOR, NOT) that implement all operations needed to verify a Groth16 proof: field arithmetic, elliptic curve operations, and pairing computations over the BN254 curve.
+`g16gen` generates a **boolean circuit** that encodes the logic of a **Groth16 proof verifier**. The circuit consists of boolean gates (AND, XOR, NOT) that implement all operations needed to verify a Groth16 proof: field arithmetic, elliptic curve operations, and pairing computations over BLS12-381 or BN254.
 
 1. **Circuit Generation**: Creates a complete boolean gate-level circuit file (`.ckt`) encoding a Groth16 proof verifier, with optimized wire ordering based on usage credits
 2. **Input Bits Extraction**: Extracts the boolean input bits that encode a specific Groth16 proof (proof points A, B, C) and its public inputs
@@ -14,7 +14,7 @@ A tool for generating boolean circuits that encode a Groth16 proof verifier, and
 
 ```
 g16gen/
-├── example_config           # Example config file that holds params to create and run ckt
+├── example_config           # Legacy BN254 compile and runtime configs
 ├── src/
 │   ├── main.rs              # CLI entry point and command handling
 │   ├── measure.rs           # Count gates and normalized wire IDs
@@ -53,7 +53,7 @@ The JSON report distinguishes source gates, emitted AND/XOR gates and allocated 
 The SP1 target requires explicit consent to use the [odd-popcount development fixture](../g16fixtures/fixtures/odd-popcount/).
 It reconstructs both configs from the embedded public key, SDK proof M and its 36 public bytes.
 The report identifies the executable and both canonical JSON configs by BLAKE3 digest.
-It covers one complete verifier with 1,824 inputs and one output. BN254 remains the default for generation.
+It covers one complete verifier with 1,824 inputs and one output. Generation and input writing require explicit fixture consent or the legacy `--bn254` flag.
 
 ### `measure --exact`
 
@@ -72,9 +72,11 @@ Use `bls12-381-fq12-` with `mul`, `square`, `cyclotomic-square`, `inverse`, `con
 
 ### BLS12-381 SP1 preflight and generation
 
-Use a locked release build and the pinned odd-popcount test key. The default
-commands below still select BN254. Each BLS command requires explicit fixture
-consent. Reserve a fresh directory for each exact measurement or generation.
+Use a locked release build and the pinned odd-popcount test key. The
+[public example](../pipeline/README.md#prepare-the-public-example) creates
+the default BLS configs from the original SDK bytes. Each BLS command
+requires explicit fixture consent. Reserve a fresh directory for each exact
+measurement or generation.
 
 ```sh
 g16gen measure --counts-only bls12-381-sp1 --allow-fixtures > counts.json
@@ -97,8 +99,8 @@ appears only after the checksum, header and output IDs match. Allow space
 for both the credits and [v5a file](measurements/README.md).
 
 ```sh
-g16gen generate --bls12-381 --allow-fixtures compile_time.json counts.json
-g16gen write-input-bits --bls12-381 --allow-fixtures run_time.json
+g16gen generate --allow-fixtures compile_time.json counts.json
+g16gen write-input-bits --allow-fixtures run_time.json
 ```
 
 The compile-time JSON holds byte arrays for `groth16_vk_bytes` (632-byte
@@ -109,7 +111,7 @@ encode the message followed by A, B and C, least-significant bit first within
 each byte. Writing inputs checks framing and points. The circuit checks
 proof acceptance.
 
-### `generate [path_to_config_file]`
+### Legacy `generate --bn254 [path_to_config_file]`
 
 Generates boolean circuit file encoding a SP1 Groth16 proof verifier as a sequence of boolean gates.
 
@@ -123,7 +125,7 @@ Generates boolean circuit file encoding a SP1 Groth16 proof verifier as a sequen
 
 **Example:**
 ```bash
-g16gen generate example_config/compile_time.json
+g16gen generate --bn254 example_config/compile_time.json
 ```
 
 **Process:**
@@ -131,7 +133,7 @@ g16gen generate example_config/compile_time.json
 2. Runs the credits pass to compute wire credits (cached for reuse)
 3. Runs the translation pass to generate the boolean circuit file with gate encodings
 
-### `write-input-bits [path_to_config_file]`
+### Legacy `write-input-bits --bn254 [path_to_config_file]`
 
 Extracts the boolean input values from a Groth16 proof and writes them to a file.
 
@@ -143,7 +145,7 @@ Extracts the boolean input values from a Groth16 proof and writes them to a file
 
 **Example:**
 ```bash
-g16gen write-input-bits example_config/run_time.json
+g16gen write-input-bits --bn254 example_config/run_time.json
 ```
 
 ### `help`
@@ -154,7 +156,7 @@ Displays usage information.
 g16gen help
 ```
 
-## Implementation Details
+## BN254 implementation details
 
 ### Caching
 
@@ -191,7 +193,7 @@ cargo build --release -p g16gen
 
 Run with logging:
 ```bash
-RUST_LOG=info ./target/release/g16gen generate example_config/compile_time.json
+RUST_LOG=info ./target/release/g16gen generate --bn254 example_config/compile_time.json
 ```
 
 ## Circuit Format
@@ -206,7 +208,6 @@ The file format is designed for efficient evaluation in garbled circuit protocol
 ## Notes
 
 - Groth16 verifier has been written based on SP1 v6 zkvm
-- All inputs use the BN254 elliptic curve (254-bit prime field) and its associated scalar field Fr
-- Compressed points use a standard compression format which is gnark's compression format
+- The BN254 path uses gnark compression. The BLS12-381 path uses arkworks compression.
 - The circuit encodes all arithmetic in binary (bit-level) representation
-- `.scripts/gates_monitor.py` uses a historical progress target of 11.17 billion source gates. See the [current BN254 source and emitted gate counts](measurements/README.md#run-identity-and-calibration).
+- Both monitors default to 27,553,164,541 emitted gates for this BLS fixture. Use `--target` in billions for other circuits. See the [BN254 source and emitted gate counts](measurements/README.md#run-identity-and-calibration).

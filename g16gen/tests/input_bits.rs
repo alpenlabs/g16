@@ -19,7 +19,7 @@ fn writes_bn254_message_then_proof_lsb_first() {
     fs::create_dir(&dir).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_g16gen"))
         .current_dir(&dir)
-        .arg("write-input-bits")
+        .args(["write-input-bits", "--bn254"])
         .arg(config)
         .output()
         .unwrap();
@@ -97,6 +97,10 @@ fn sp1_cli_rejects_missing_or_bad_inputs_before_writing() {
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("bad.json"), b"{}").unwrap();
     for args in [
+        "write-input-bits bad.json",
+        "generate bad.json",
+        "sp1-config bad.json bad.json bad.json",
+        "sp1-config --allow-fixtures bad.json bad.json bad.json",
         "write-input-bits --bls12-381 --allow-fixtures bad.json",
         "generate --bls12-381 bad.json counts.json",
         "generate --bls12-381 --allow-fixtures bad.json",
@@ -112,5 +116,41 @@ fn sp1_cli_rejects_missing_or_bad_inputs_before_writing() {
         assert!(!output.status.success(), "{args}");
     }
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exports_only_the_checked_sp1_parameters_and_message() {
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    let public = Path::new(env!("CARGO_MANIFEST_DIR")).join("../g16fixtures/fixtures/odd-popcount");
+    let v: Value = serde_json::from_slice(&fs::read(public.join("vectors.json")).unwrap()).unwrap();
+    let dir = env::temp_dir().join(format!("g16gen-export-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let bytes = |value: &Value| serde_json::from_value::<Vec<u8>>(value.clone()).unwrap();
+    let export = || {
+        Command::new(env!("CARGO_BIN_EXE_g16gen"))
+            .current_dir(&dir)
+            .args(["sp1-config", "--allow-fixtures", "program"])
+            .arg(public.join("groth16_vk.bin"))
+            .arg("root")
+            .arg(public.join("n.proof"))
+            .arg("values")
+            .output()
+            .unwrap()
+    };
+
+    fs::write(dir.join("program"), bytes(&v["program_vk_hash"])).unwrap();
+    fs::write(dir.join("root"), bytes(&v["vk_root"])).unwrap();
+    fs::write(dir.join("values"), bytes(&v["m"]["values"])).unwrap();
+    assert!(!export().status.success());
+    assert!(!dir.join("compile_time.json").exists());
+    fs::write(dir.join("values"), bytes(&v["n"]["values"])).unwrap();
+    let result = export();
+    assert!(result.status.success(), "{result:?}");
+    let sha = |name| format!("{:x}", Sha256::digest(fs::read(dir.join(name)).unwrap()));
+    assert_eq!(sha("compile_time.json"), v["compile_time_sha256"]);
+    assert_eq!(sha("run_time.json"), v["n"]["runtime_sha256"]);
+    assert!(!export().status.success()); // Preserve a previous export.
     fs::remove_dir_all(dir).unwrap();
 }

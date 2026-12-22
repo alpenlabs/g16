@@ -1013,6 +1013,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ark-serialize",
+ "blake3",
  "chrono",
  "ckt-fmtv5-types",
  "ckt-lvl",
@@ -3172,8 +3173,11 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 name = "verify"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "blake3",
  "ckt-fmtv5-types",
  "monoio",
+ "serde_json",
 ]
 
 [[package]]
