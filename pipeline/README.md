@@ -54,6 +54,22 @@ cargo run --locked --release -p verify -- --allow-fixtures --expected-manifest "
 
 `manifest.json` is compact UTF-8 JSON with lexicographically sorted keys and no trailing newline. It binds the fixture and SP1 revision, SHA-256 of the external guest entry point and its ELF, both VK encodings, program key, recursion root, fixed fields, framing, digest convention, input order, canonical configuration, CKT revisions, dimensions, output slot and a streamed BLAKE3 digest of the whole v5c file. Verification checks the supplied pin, regenerates these bytes from the fixture pins and the checked file, and compares them exactly. The checks establish artifact identity. Proof evaluation remains a separate step.
 
+## Reproduce and execute the fixture
+
+Use two independent, clean generation directories and the same locked source, toolchain and pinned public parameters. Run them sequentially. Before reusing disk space, retain the small configs, reports and manifest outside the run directory. Record the command, revision, time, peak memory and file sizes for each run. Require byte-identical manifests and matching whole-file `v5c_blake3` values. Use the first trusted manifest's BLAKE3 digest as `EXPECTED` for the second run. Never take the pin from the file under test.
+
+For the retained second run, use a stable directory with no concurrent writes. This manual test rechecks the manifest and v5c via `verify`, checks the retained v5a with `g16check` and feeds one pass over v5c to six independent CKT cleartext tasks. All checks use public development parameters. The test reads hundreds of GiB and does not generate a new circuit.
+
+```bash
+set -eo pipefail
+G16_ALLOW_FIXTURES=1 G16_RUN_DIR="$OUT/runs/latest" G16_EXPECTED_MANIFEST="$EXPECTED" \
+  cargo test --locked --release -p g16gen --test input_bits -- \
+  --ignored --exact verified_sp1_artifact --color never --nocapture | tee "$OUT/acceptance.log"
+grep -F 'test result: ok. 1 passed' "$OUT/acceptance.log"
+```
+
+Expect `true, true, false, false, false, false` for M, N, M's proof on N, N's proof on M, M with its first message bit flipped, and M with A's sort bit flipped. The normal `input_bits` tests check those six native verdicts, all 1,824 bits per CLI output and the cleartext runner on a tiny circuit. The [raw circuit checks](../g16gen/measurements/README.md) run separately. An error at any stage fails acceptance.
+
 ## Legacy BN254
 
 Use `gen --bn254 --vkey program.bin` for the original BN254 pipeline and `verify --bn254 v5c.ckt program.bin` for its memo and checksum check. The legacy path keeps the original SP1 v6 constants and 1,312-input layout.
