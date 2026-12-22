@@ -8,12 +8,12 @@ use g16ckt::{
     circuit::{
         CircuitMode, EncodeInput, StreamingMode, TRUE_WIRE, component_meta::ComponentMetaBuilder,
     },
-    gadgets::groth16::groth16_verify_compressed_over_raw_public_input,
+    gadgets::{groth16::groth16_verify_compressed_over_raw_public_input, groth16_bls12_381},
     storage::Credits,
 };
 use serde_json::{Value, json};
 
-use crate::circuit_args::CompileTimeData;
+use crate::circuit_args::{CompileTimeData, bls12_381};
 
 mod exact;
 mod fields;
@@ -200,15 +200,71 @@ fn count<I: EncodeInput<Counter>>(
     Ok(report)
 }
 
-pub fn run(target: &str, exact: bool) -> Result<Value, Box<dyn Error>> {
-    let generator = if exact {
+pub const SP1: &str = "bls12-381-sp1";
+
+// Use the pinned SDK envelope to reproduce and parse both canonical JSON
+// configs. The proof determines the input bits, never the circuit shape.
+fn sp1_fixture(
+    allow_fixtures: bool,
+) -> Result<(bls12_381::CompileTimeData, bls12_381::RunTimeData), Box<dyn Error>> {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        program_vk_hash: [u8; 32],
+        vk_root: [u8; 32],
+        m: Message,
+    }
+    #[derive(serde::Deserialize)]
+    struct Message {
+        values: Vec<u8>,
+    }
+
+    let v: Fixture = serde_json::from_slice(include_bytes!(
+        "../../g16fixtures/fixtures/odd-popcount/vectors.json"
+    ))?;
+    let params = bls12_381::CompileTimeData::from_gnark(
+        include_bytes!("../../g16fixtures/fixtures/odd-popcount/groth16_vk.bin"),
+        &v.program_vk_hash,
+        &v.vk_root,
+        allow_fixtures,
+    )?;
+    let input = params.import(
+        include_bytes!("../../g16fixtures/fixtures/odd-popcount/m.proof"),
+        &v.m.values,
+    )?;
+    Ok((
+        bls12_381::CompileTimeData::from_json(&params.to_json()?[..], allow_fixtures)?,
+        bls12_381::RunTimeData::from_json(&input.to_json()?[..])?,
+    ))
+}
+
+pub fn run(target: &str, exact: bool, allow_fixtures: bool) -> Result<Value, Box<dyn Error>> {
+    if target == SP1 && (exact || !allow_fixtures) {
+        return Err("use --counts-only bls12-381-sp1 --allow-fixtures".into());
+    }
+    let generator = if exact || target == SP1 {
         let mut binary = blake3::Hasher::new();
         binary.update_reader(fs::File::open(env::current_exe()?)?)?;
         Some(binary.finalize())
     } else {
         None
     };
-    let (mut report, name, config) = if let Some(report) = fields::measure(target, exact)? {
+    let (mut report, name, config) = if target == SP1 {
+        let (params, input) = sp1_fixture(allow_fixtures)?;
+        let key = params.folded_key();
+        let mut report = count(&input.to_bits(), false, |ctx, wires| {
+            vec![
+                groth16_bls12_381::groth16_verify_compressed_over_raw_public_input(
+                    ctx, wires, &key,
+                )
+                .expect("checked fixture key has one live input and finite gamma and delta"),
+            ]
+        })?;
+        report["program_vk_hash"] = json!(params.memo());
+        report["runtime_blake3"] = json!(blake3::hash(&input.to_json()?).to_string());
+        report["max_component_credits"] = Value::Null;
+        report["fixture"] = json!("odd-popcount/m");
+        (report, SP1, String::from_utf8(params.to_json()?)?)
+    } else if let Some(report) = fields::measure(target, exact)? {
         (report, target, target.to_owned())
     } else {
         let config = fs::read_to_string(target)?;
@@ -238,6 +294,14 @@ mod tests {
 
     use super::*;
     use crate::modes::translate::TranslationMode;
+
+    #[test]
+    fn sp1_fixture_uses_a_checked_proof_and_a_single_live_scalar() {
+        assert!(sp1_fixture(false).is_err());
+        let (params, input) = sp1_fixture(true).unwrap();
+        assert_eq!(input.to_bits().len(), 1824);
+        assert_eq!(params.folded_key().gamma_abc_g1.len(), 2);
+    }
 
     #[monoio::test]
     async fn counts_and_ordered_gates_match_translation_for_every_gate_type() {

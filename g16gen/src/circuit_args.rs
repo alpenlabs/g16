@@ -10,6 +10,8 @@ use g16ckt::{
 };
 use serde::Deserialize;
 
+pub(crate) mod bls12_381;
+
 /// Size of raw input message
 /// Raw input is concatenation of multiple serialized fields (say deposit index and operator pub key)
 /// How the values are serialized and ordered depends upon the host program

@@ -1,5 +1,55 @@
 # Field costs, pairing and BLS12-381 capacity
 
+## SP1 odd-popcount verifier
+
+To count the complete folded circuit, use a locked release build from the workspace root.
+
+```sh
+cargo run --locked --release -p g16gen -- measure --counts-only bls12-381-sp1 --allow-fixtures
+```
+
+The odd-popcount fixture uses one live public scalar. This count includes
+the message hash, A/B/C decoders, typed verifier and final validity gates.
+It replaces the entire projection below for this guest.
+
+| Measured quantity | Count |
+|---|---:|
+| Primary inputs | 1,824 |
+| Source gates | 26,947,582,797 |
+| AND gates | 6,540,326,361 |
+| XOR gates | 21,012,838,180 |
+| Emitted gates | 27,553,164,541 |
+| Normalized IDs, including the two constants | 27,553,166,367 |
+| Highest ID and sole output | 27,553,166,366 |
+
+The count leaves 41,166,310,369 IDs free in the 36-bit format. Using the
+packing formulas below gives 426.61 GiB for v5a and 311.14 GiB for v5c.
+Dense fanout alone would need 102.64 GiB of RAM. Gate fanout, component
+credits and scratch usage still need exact preflight before generation.
+No circuit files were written.
+
+The Rust 1.91.0 release run reported these BLAKE3 identities. The executable
+hash can differ across builds.
+
+| Input | BLAKE3 |
+|---|---|
+| Canonical compile-time JSON | `e558f072656ac2b7dc7d67704123db964df0b93db10d00ac875e0a858cfb4b53` |
+| Canonical runtime JSON for M | `573bbba64077fd3b5f37b68dc4683a8e1c481adcb837d7a78463b388d365e3a8` |
+| Generator | `3e0e829bf3278ae20b043dca9c6a830fc661711f941fd698ac0f0e3b46fb5a87` |
+
+Use a separate command for all twelve long streaming checks. They
+cover both valid proofs, both cross-pairings, an even message, negated
+A, B and C, invalid G2 padding, G1 and G2 nonmembers and a synthetic
+case where the pairing holds but the prepared input is the identity.
+
+```sh
+cargo test --locked --release -p g16gen --bin g16gen circuit_args::bls12_381::tests::stream:: -- --ignored
+```
+
+To tune concurrency for available CPU and RAM, append `--test-threads=N` with a positive integer.
+
+## Historical projection
+
 **The five-input projection fits the 36-bit v5a wire-ID range.**
 It leaves 41.16 billion IDs free. Gate credits, component credits and
 scratch usage still need verification on the complete configuration.

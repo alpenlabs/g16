@@ -34,7 +34,7 @@ g16gen/
 
 ### `measure --counts-only`
 
-Count a field primitive, a BLS12-381 subgroup check, a pairing stage or the configured BN254 verifier. Large targets can take several minutes.
+Count a field primitive, a BLS12-381 subgroup check, a pairing stage, the SP1 fixture verifier or the configured BN254 verifier. Large targets can take several minutes.
 
 ```bash
 g16gen measure --counts-only bn254-fq-double
@@ -44,10 +44,16 @@ g16gen measure --counts-only bls12-381-g2-subgroup
 g16gen measure --counts-only bls12-381-miller-loop
 g16gen measure --counts-only bls12-381-final-exponentiation
 g16gen measure --counts-only bls12-381-pairing
+g16gen measure --counts-only bls12-381-sp1 --allow-fixtures
 g16gen measure --counts-only example_config/compile_time.json
 ```
 
 The JSON report distinguishes source gates, emitted AND/XOR gates and allocated wire IDs. The estimated fanout size is four bytes per ID. The v5a fit check covers wire IDs only. Maximum fanout and peak scratch slots remain unknown (`null`).
+
+The SP1 target requires explicit consent to use the [odd-popcount development fixture](../g16fixtures/fixtures/odd-popcount/).
+It reconstructs both configs from the embedded public key, SDK proof M and its 36 public bytes.
+The report identifies the executable and both canonical JSON configs by BLAKE3 digest.
+It covers one complete verifier with 1,824 inputs and one output. BN254 remains the default for generation.
 
 ### `measure --exact`
 
@@ -56,7 +62,7 @@ g16gen measure --exact bn254-fq-double
 g16gen measure --exact bls12-381-fq12-mul-by-014-gamma
 ```
 
-The same targets accept `--exact`. Run `--counts-only` first and check `estimated_fanout_bytes`. Exact mode traverses the circuit three times and needs a single fanout vector of that size, plus working memory. The example verifier and the three-pair BLS loop each need over 44 GiB for the vector alone. The composed pairing needs about 72 GiB.
+All targets except `bls12-381-sp1` accept `--exact`. Run `--counts-only` first and check `estimated_fanout_bytes`. Exact mode traverses the circuit three times and needs a single fanout vector of that size, plus working memory. The example verifier and the three-pair BLS loop each need over 44 GiB for the vector alone. The composed pairing needs about 72 GiB.
 
 The JSON adds maximum gate fanout, peak scratch slots and fit checks for v5a credits and the runner's slot count. Component credits are a separate check and remain unknown (`null`). `generator_blake3` identifies the executable. `config_blake3` hashes the exact compile-time file bytes or the literal primitive name. Constant products also report `key_source_blake3`.
 
