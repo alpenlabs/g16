@@ -10,7 +10,7 @@ use ark_relations::{
 use ark_snark::SNARK;
 use g16ckt::{
     circuit::CircuitBuilder,
-    gadgets::groth16_bls12_381::{Groth16VerifyInput, groth16_verify},
+    gadgets::groth16::{Groth16VerifyInput, groth16_verify},
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;

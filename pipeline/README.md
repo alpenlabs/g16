@@ -69,7 +69,3 @@ grep -F 'test result: ok. 1 passed' "$OUT/acceptance.log"
 ```
 
 Expect `true, true, false, false, false, false` for M, N, M's proof on N, N's proof on M, M with its first message bit flipped, and M with A's sort bit flipped. The normal `input_bits` tests check those six native verdicts, all 1,824 bits per CLI output and the cleartext runner on a tiny circuit. The [raw circuit checks](../g16gen/measurements/README.md) run separately. An error at any stage fails acceptance.
-
-## Legacy BN254
-
-Use `gen --bn254 --vkey program.bin` for the original BN254 pipeline and `verify --bn254 v5c.ckt program.bin` for its memo and checksum check. The legacy path keeps the original SP1 v6 constants and 1,312-input layout.

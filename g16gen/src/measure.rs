@@ -8,12 +8,12 @@ use g16ckt::{
     circuit::{
         CircuitMode, EncodeInput, StreamingMode, TRUE_WIRE, component_meta::ComponentMetaBuilder,
     },
-    gadgets::{groth16::groth16_verify_compressed_over_raw_public_input, groth16_bls12_381},
+    gadgets::groth16_bls12_381,
     storage::Credits,
 };
 use serde_json::{Value, json};
 
-use crate::circuit_args::{CompileTimeData, bls12_381};
+use crate::circuit_args::bls12_381;
 
 mod exact;
 mod fields;
@@ -311,15 +311,8 @@ pub fn run(target: &str, exact: bool, allow_fixtures: bool) -> Result<Value, Box
         report["max_component_credits"] = Value::Null;
         report["fixture"] = json!("odd-popcount/m");
         (report, SP1, String::from_utf8(params.to_json()?)?)
-    } else if let Some(report) = fields::measure(target, exact)? {
-        (report, target, target.to_owned())
     } else {
-        let config = fs::read_to_string(target)?;
-        let input = serde_json::from_str::<CompileTimeData>(&config)?.into_compiletime_input();
-        let report = count(&input, exact, |ctx, wires| {
-            vec![groth16_verify_compressed_over_raw_public_input(ctx, wires)]
-        })?;
-        (report, "bn254-verifier", config)
+        (fields::measure(target, exact)?, target, target.to_owned())
     };
     if let Some(hash) = generator {
         report["generator_blake3"] = json!(hash.to_string());

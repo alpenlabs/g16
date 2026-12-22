@@ -19,21 +19,21 @@ fn measure_without_writing_files(flag: &str, target: &str) -> Value {
 }
 
 #[test]
-fn counts_bn254_doubling_without_writing_files() {
-    let report = measure_without_writing_files("--counts-only", "bn254-fq-double");
+fn counts_bls_doubling_without_writing_files() {
+    let report = measure_without_writing_files("--counts-only", "bls12-381-fq-double");
     assert_eq!(
         report,
         json!({
-            "primary_inputs": 254,
-            "output_ids": (2287..=4311).step_by(8).collect::<Vec<_>>(),
-            "source_gates": 2031,
-            "and_gates": 1269,
-            "xor_gates": 2792,
-            "emitted_gates": 4061,
-            "normalized_ids": 4317,
-            "max_normalized_id": 4316,
+            "primary_inputs": 381,
+            "output_ids": (1601..=4641).step_by(8).collect::<Vec<_>>(),
+            "source_gates": 1906,
+            "and_gates": 1524,
+            "xor_gates": 2740,
+            "emitted_gates": 4264,
+            "normalized_ids": 4647,
+            "max_normalized_id": 4646,
             "wire_ids_fit_v5a": true,
-            "estimated_fanout_bytes": 17_268,
+            "estimated_fanout_bytes": 18_588,
             "max_fanout": null,
             "peak_scratch_slots": null,
         })
@@ -41,18 +41,18 @@ fn counts_bn254_doubling_without_writing_files() {
 }
 
 #[test]
-fn exact_bn254_doubling_identifies_config_and_build() {
-    let report = measure_without_writing_files("--exact", "bn254-fq-double");
+fn exact_bls_doubling_identifies_config_and_build() {
+    let report = measure_without_writing_files("--exact", "bls12-381-fq-double");
     let mut hash = blake3::Hasher::new();
     hash.update_reader(fs::File::open(env!("CARGO_BIN_EXE_g16gen")).unwrap())
         .unwrap();
     assert_eq!(report["generator_blake3"], hash.finalize().to_string());
     assert_eq!(
         report["config_blake3"],
-        blake3::hash(b"bn254-fq-double").to_string()
+        blake3::hash(b"bls12-381-fq-double").to_string()
     );
-    assert_eq!(report["target"], "bn254-fq-double");
-    assert_eq!(report["max_fanout"], 762);
+    assert_eq!(report["target"], "bls12-381-fq-double");
+    assert_eq!(report["max_fanout"], 1143);
     assert_eq!(report["peak_scratch_slots"], 768);
     assert_eq!(report["fanout_fits_v5a"], true);
     assert_eq!(report["scratch_fits_runner"], true);
@@ -122,23 +122,10 @@ fn fq12_lines_replace_only_c0_with_a_fixture_constant() {
 #[cfg_attr(debug_assertions, ignore = "run full streaming inversions in release")]
 fn inverse_counts_match_streaming_execution() {
     use g16ckt::{
-        FqWire as Bn,
         ark::{self, Field},
         circuit::{CircuitBuilder, FromWires, WiresObject},
         gadgets::bls12_381::Fq as Bls,
     };
-
-    let x = ark::Fq::from(7u8);
-    let input: [bool; 254] = Bn::to_bits(Bn::as_montgomery(x)).try_into().unwrap();
-    let out = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(input, 65_536, |ctx, bits| {
-        Bn::inverse_montgomery(ctx, &Bn::from_wires(bits).unwrap()).to_wires_vec()
-    });
-    let report = measure_without_writing_files("--counts-only", "bn254-fq-inverse");
-    assert_eq!(report["source_gates"], out.gate_count.total_gate_count());
-    assert_eq!(
-        out.output_value,
-        Bn::to_bits(Bn::as_montgomery(x.inverse().unwrap()))
-    );
 
     let x = ark::bls12_381::Fq::from(7u8);
     let input = Bls::to_bits(Bls::as_montgomery(x));
@@ -159,10 +146,11 @@ fn invalid_measure_syntax_fails() {
         "measure",
         "measure --counts-only",
         "measure --exact",
-        "measure --counts-only --exact bn254-fq-double",
-        "measure --unknown bn254-fq-double",
-        "measure --counts-only bn254-fq-double extra",
-        "measure --counts-only bn254-fq-double --allow-fixtures",
+        "measure --counts-only --exact bls12-381-fq-double",
+        "measure --counts-only unknown-target",
+        "measure --unknown bls12-381-fq-double",
+        "measure --counts-only bls12-381-fq-double extra",
+        "measure --counts-only bls12-381-fq-double --allow-fixtures",
         "measure --counts-only bls12-381-sp1",
         "measure --exact bls12-381-sp1 --allow-fixtures",
         "measure --counts-only bls12-381-sp1 --allow-fixtures extra",

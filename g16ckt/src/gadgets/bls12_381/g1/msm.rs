@@ -39,7 +39,7 @@ impl G1Projective {
         Self::from_wires(&selected).unwrap()
     }
 
-    // Fixed-base windows, as in BN254's scalar_mul_by_constant_base_montgomery.
+    // Fixed-base windows.
     // At 255 bits the last selector has only five bits.
     #[component(offcircuit_args = "base")]
     fn scalar_mul_by_constant_base_montgomery(

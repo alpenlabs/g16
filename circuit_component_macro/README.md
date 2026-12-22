@@ -140,7 +140,7 @@ fn mul_by_const_pow2(
 ## Requirements
 
 1. First parameter must be `&mut impl CircuitContext` (or any mutable reference to a type implementing `CircuitContext`).
-2. All subsequent parameters must implement `WiresObject` (e.g., `WireId`, tuples, `Vec<WireId>`, BN254 wire types, etc.).
+2. All subsequent parameters must implement `WiresObject` (e.g., `WireId`, tuples, `Vec<WireId>`, BLS12-381 wire types, etc.).
 3. The return type must implement `WiresObject`.
 4. No more than 16 input parameters (excluding the context and any `offcircuit_args`).
 5. Parameters must be simple identifiers (no patterns).

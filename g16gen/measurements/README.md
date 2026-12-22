@@ -62,7 +62,7 @@ Keep full generation for this configuration blocked until those checks pass.
 ## Reproduce the measurements
 
 From the workspace root, use a 64-bit release build. The script runs
-the 34 field replays serially, then counts five larger circuits without
+the 22 field replays serially, then counts five larger circuits without
 replay. The largest field replay vector takes 2.15 GiB for the BLS
 square-root check. Exact replay of the full pairing alone would require
 71.96 GiB plus working memory.
@@ -73,7 +73,6 @@ bin="${CARGO_TARGET_DIR:-target}/release/g16gen"
 csv=$(mktemp)
 python3 g16gen/measurements/collect.py "$bin" > "$csv"
 diff -u g16gen/measurements/fields.csv "$csv"
-"$bin" measure --counts-only g16gen/example_config/compile_time.json
 cargo test --locked --release -p g16gen --all-targets --all-features
 cargo test --locked --release -p g16ckt --lib --all-features -- --ignored --exact \
   gadgets::bls12_381::pairing::tests::signed_multi_miller_loop_matches_arkworks
@@ -81,20 +80,18 @@ cargo test --locked --release -p g16ckt --lib --all-features -- --ignored --exac
   gadgets::bls12_381::pairing::tests::final_exponentiation_matches_arkworks
 ```
 
-[fields.csv](fields.csv) records twelve matched operations on two curves,
-ten BLS Fq12 operations, three pairing targets and two subgroup checks.
-The original 35 rows are unchanged. Inputs specify the wire shape.
-Products, squares, inverses and roots use circuit Montgomery residues.
-`sqrt` includes a square and equality test on both curves. Its only terminal
-output is the validity bit since the square reads the candidate. The release
-test `inverse_counts_match_streaming_execution` inverted Montgomery 7 on
-both curves. The raw results matched arkworks and the source counts matched
-the two Fq inverse rows.
+[fields.csv](fields.csv) retains all 27 BLS rows of the original 39-row sweep.
+It covers twelve Fq operations, ten Fq12 operations, three pairing targets
+and two subgroup checks. Inputs specify the wire shape. Products, squares,
+inverses and roots use circuit Montgomery residues. The only terminal
+output of `sqrt` is the validity bit since the square reads the candidate.
+The release test `inverse_counts_match_streaming_execution` checks
+Montgomery 7 against arkworks and the measured source count.
 
 `mul-gamma` and `mul-delta` measure the Montgomery product by the real
 component of the first prepared line's c1 coefficient for −γ and −δ.
 These are samples of the x-coordinate scaling cost. `key_source_blake3`
-identifies the embedded BN configuration or BLS key. Changing the key
+identifies the embedded BLS key. Changing the key
 invalidates this projection. Rebuild before remeasuring.
 
 Each `bls12-381-fq12-` target returns 4,572 wires. The checked inverse
@@ -162,7 +159,7 @@ The following identities use SHA-256.
 | Input or executable | Digest |
 |---|---|
 | [Public measurement key](../../g16fixtures/fixtures/README.md) | `4c29bc1b0284bc4759060b8fd8075ce9f6f1e8be195e871db61f6fa330355687` |
-| [BN254 configuration](../example_config/compile_time.json) | `4598a43489ad955a072490c236565be47bc23e522678b72c4ceb8ddfba74ff33` |
+| Historical BN254 configuration | `4598a43489ad955a072490c236565be47bc23e522678b72c4ceb8ddfba74ff33` |
 | 39-row sweep executable | `d130cc97edabb1187a82b6aeb4a69b821bf180bbbb899641c52e3493ba5abf4b` |
 | Prior 35-row executable | `33120e59c8f36396ba374e59111f7598aeb903b2a35a229c244f86294d7f96c6` |
 | Prior 34-row executable | `ac4911072b495e2c8c13864190dc7da32415d0aea5be3e5809c2d2d1aa007663` |
@@ -174,10 +171,10 @@ The BN254 doubling test checked 2,031 source gates, 1,269 ANDs, 2,792 XORs,
 `prealloc` reported the same 768 slots as replay. A separate trace with a
 duplicate read and dead output also agreed.
 
-For the production BN254 configuration, run `measure --counts-only`,
-`measure --exact` and `generate` with the same release executable and
-absolute configuration path. Use a fresh directory without caches. Then
-run `lvl prealloc g16.ckt g16.v5c`. Allow space for both files and caches.
+The BN254 rows and configuration belong to the historical calibration.
+The original run used one release executable for counting, replay and
+generation, followed by `lvl prealloc`. The current CLI accepts BLS12-381
+targets only.
 
 | Local BN254 stage | Elapsed seconds | Peak RSS in bytes |
 |---|---:|---:|
