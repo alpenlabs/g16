@@ -1,5 +1,7 @@
 use std::error::Error;
 
+use super::preflight::{Packed, Spool, Writer};
+
 use ckt_fmtv5_types::{
     GateType,
     v5::a::{MAX_CREDITS, MAX_WIRE_ID},
@@ -13,13 +15,17 @@ enum Pass {
     Size,
     Fanout,
     Replay,
+    Emit(Box<Writer>),
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Exact {
     pass: Pass,
     trace: blake3::Hasher,
+    trace_buffer: Vec<u8>,
     fanout: Vec<u32>,
+    packed: Option<Packed>,
+    spool: Option<Spool>,
     pinned: usize,
     remaining_reads: u64,
     max_fanout: u32,
@@ -31,12 +37,62 @@ pub(super) struct Exact {
 
 impl Exact {
     pub fn trace(&self) -> blake3::Hash {
-        self.trace.finalize()
+        self.trace.clone().update(&self.trace_buffer).finalize()
+    }
+
+    fn reset_trace(&mut self) {
+        self.trace.reset();
+        self.trace_buffer.clear();
+    }
+
+    pub(super) fn bounded(primary: usize, packed: Packed) -> Self {
+        Self {
+            pass: Pass::Fanout,
+            pinned: primary + WireId::MIN.0,
+            packed: Some(packed),
+            ..Self::default()
+        }
+    }
+
+    fn get(&self, id: usize) -> u32 {
+        match &self.packed {
+            Some(table) => table.get(id),
+            None => self.fanout[id],
+        }
+    }
+
+    fn set(&mut self, id: usize, n: u32) {
+        match &mut self.packed {
+            Some(table) => table.set(id, n),
+            None => self.fanout[id] = n,
+        }
+    }
+
+    pub(super) fn spool(&mut self, spool: Spool) {
+        assert!(self.max_fanout <= MAX_CREDITS, "24-bit gate credit limit");
+        self.spool = Some(spool);
+    }
+
+    pub(super) fn take_spool(&mut self) -> Spool {
+        self.packed = None;
+        self.spool.take().unwrap()
+    }
+
+    pub(super) fn emit(&mut self, writer: Writer) {
+        self.reset_trace();
+        self.pass = Pass::Emit(Box::new(writer));
+    }
+
+    pub(super) fn into_writer(self) -> Writer {
+        let Pass::Emit(writer) = self.pass else {
+            unreachable!()
+        };
+        *writer
     }
 
     pub fn start_fanout(&mut self, primary: usize, ids: u64) -> Result<(), Box<dyn Error>> {
         self.pass = Pass::Fanout;
-        self.trace.reset();
+        self.reset_trace();
         self.pinned = primary
             .checked_add(WireId::MIN.0)
             .expect("input count overflow");
@@ -50,51 +106,55 @@ impl Exact {
     pub fn start_replay(&mut self, outputs: &[WireId]) {
         for &WireId(id) in outputs {
             if id >= self.pinned {
-                assert_eq!(
-                    self.fanout[id], 0,
-                    "output {id} must be produced and terminal"
-                );
+                assert_eq!(self.get(id), 0, "output {id} must be produced and terminal");
             }
         }
         self.pass = Pass::Replay;
-        self.trace.reset();
+        self.reset_trace();
         self.live = self.pinned as u64;
         self.peak = self.live;
     }
 
     pub fn gate(&mut self, op: GateType, a: WireId, b: WireId, out: WireId) {
         // Include the operation and all ordered IDs, even when counts are unchanged.
-        self.trace.update(&[op as u8]);
+        self.trace_buffer.push(op as u8);
         for id in [a, b, out] {
-            self.trace.update(&(id.0 as u64).to_le_bytes());
+            self.trace_buffer
+                .extend_from_slice(&(id.0 as u64).to_le_bytes());
         }
-        let operands = [a.0, b.0].into_iter().filter(|&id| id >= self.pinned);
+        if self.trace_buffer.len() >= 25 * 16384 {
+            self.trace.update(&self.trace_buffer);
+            self.trace_buffer.clear();
+        }
+        let pinned = self.pinned;
+        let operands = [a.0, b.0].into_iter().filter(|&id| id >= pinned);
         match self.pass {
             Pass::Size => {}
             Pass::Fanout => {
                 for id in operands {
-                    let reads = &mut self.fanout[id];
-                    *reads = reads
+                    let reads = self
+                        .get(id)
                         .checked_add(1)
                         .expect("missing producer or fanout overflow");
-                    self.max_fanout = self.max_fanout.max(*reads);
+                    self.set(id, reads);
+                    self.max_fanout = self.max_fanout.max(reads);
                     self.remaining_reads =
                         self.remaining_reads.checked_add(1).expect("read overflow");
                 }
                 assert!(
-                    out.0 >= self.pinned && self.fanout[out.0] == u32::MAX,
+                    out.0 >= self.pinned && self.get(out.0) == u32::MAX,
                     "duplicate producer"
                 );
-                self.fanout[out.0] = 0;
+                self.set(out.0, 0);
             }
             Pass::Replay => {
                 // prealloc recycles each operand's slot at last use, before allocating out.
                 for id in operands {
-                    let reads = &mut self.fanout[id];
-                    *reads = reads.checked_sub(1).expect("fanout underflow");
+                    let reads = self.get(id).checked_sub(1).expect("fanout underflow");
+                    self.set(id, reads);
                     self.remaining_reads =
                         self.remaining_reads.checked_sub(1).expect("read underflow");
-                    if *reads == 0 {
+                    if reads == 0 {
                         self.live = self.live.checked_sub(1).expect("scratch slot underflow");
                     }
                 }
@@ -102,17 +162,29 @@ impl Exact {
                 self.live = self.live.checked_add(1).expect("scratch slot overflow");
                 self.peak = self.peak.max(self.live);
                 // At production a zero credit means this slot will never be released.
-                if self.fanout[out.0] == 0 {
+                let credits = self.get(out.0);
+                if let Some(spool) = &mut self.spool {
+                    spool.push(credits);
+                }
+                if credits == 0 {
                     self.zero_credit_outputs += 1;
                 }
                 let transient = self.live - self.pinned as u64 - self.zero_credit_outputs;
                 self.peak_transient = self.peak_transient.max(transient);
             }
+            Pass::Emit(ref mut writer) => writer.push(op, a, b, out),
         }
     }
 
     pub fn finish(&self, report: &mut Value) {
         assert_eq!(self.remaining_reads, 0, "unmatched fanout reads");
+        if self.packed.is_some() {
+            assert_eq!(
+                self.live,
+                self.pinned as u64 + self.zero_credit_outputs,
+                "live transient slots remain"
+            );
+        }
         report["max_fanout"] = json!(self.max_fanout);
         report["peak_scratch_slots"] = json!(self.peak);
         report["zero_credit_outputs"] = json!(self.zero_credit_outputs);
