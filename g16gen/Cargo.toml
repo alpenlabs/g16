@@ -22,3 +22,11 @@ ark-bn254 = "0.5.0"
 serde_json = "1.0"
 serde = { version = "1.0.225", features = ["derive"] }
 sha2 = "0.10"
+
+[dev-dependencies]
+anyhow = "1"
+bitvec = "1"
+ckt-gobble = { git = "https://github.com/alpenlabs/ckt", branch = "integration/bls12-381" }
+ckt-runner-exec = { git = "https://github.com/alpenlabs/ckt", branch = "integration/bls12-381" }
+ckt-runner-types = { git = "https://github.com/alpenlabs/ckt", branch = "integration/bls12-381" }
+rayon = "1"
