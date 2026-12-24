@@ -30,7 +30,7 @@ Modes:
 
 Other behavior:
 - Follows the file (tail -f style) and shows aggregate stats + ETA.
-- Target gates per instance: 11,174,708,821 (fixed for Groth16 verifier).
+- Default target: 27,553,164,541 emitted gates per BLS12-381 fixture instance.
 
 Environment (optional):
     WINDOW_SEC   - sliding window length in seconds (default: 30)
@@ -591,7 +591,7 @@ def print_status(
     active_instances = []
     total_active_gates = 0
 
-    # Detect stalled instances (no updates for >10 seconds with high completion)
+    # A stall before the target does not establish completion.
     stall_threshold = 10.0  # seconds
 
     for inst_id, inst_samples in sorted(by_instance.items()):
@@ -605,23 +605,12 @@ def print_status(
             if inst_id not in instance_times:
                 instance_times[inst_id] = {'start': first_inst_time, 'end': None}
 
-            # Check if instance appears to be completed
-            time_since_update = last_time - latest_time
-            progress_pct = (latest / target_gates) * 100
-
-            # Mark as completed if:
-            # 1. Already marked as completed
-            # 2. Has reached 11.15b (the typical completion point)
-            # 3. Has >99.5% progress and hasn't updated recently
             if inst_id in completed_instances:
-                pass  # Already completed
-            elif latest >= 11_150_000_000:  # 11.15b gates = typical completion
-                completed_instances[inst_id] = latest_time  # Store completion time
+                continue
+            if latest >= target_gates:
+                completed_instances[inst_id] = latest_time
                 instance_times[inst_id]['end'] = latest_time
-            elif progress_pct >= 99.5 and time_since_update > stall_threshold:
-                completed_instances[inst_id] = latest_time  # Store completion time
-                instance_times[inst_id]['end'] = latest_time
-            elif inst_id not in completed_instances:
+            else:
                 active_instances.append(inst_id)
                 total_active_gates += latest
 
@@ -712,13 +701,12 @@ def print_status(
             else:
                 runtime_str = "N/A"
 
-            # Check if likely completed (>99% and stalled)
             time_since_update = last_time - by_instance[inst_id][-1].t
-            if progress_pct >= 99.0 and time_since_update > 10.0:
+            if time_since_update > stall_threshold:
                 if MODE == "evaluation":
-                    print(f"  {fmt_gates(gates):>10s}  |   FINISHING  |  Time: {runtime_str:>10s}")
+                    print(f"  {fmt_gates(gates):>10s}  |   STALLED    |  Time: {runtime_str:>10s}")
                 else:
-                    print(f"  Instance {inst_id:2d}: {fmt_gates(gates):>10s}  |   FINISHING  |  Time: {runtime_str:>10s}")
+                    print(f"  Instance {inst_id:2d}: {fmt_gates(gates):>10s}  |   STALLED    |  Time: {runtime_str:>10s}")
             else:
                 status = f"{progress_pct:5.1f}%"
                 if MODE == "evaluation":
@@ -769,7 +757,7 @@ def print_status(
             from datetime import datetime, timezone
             finish_ts = datetime.fromtimestamp(last_time + eta, tz=timezone.utc)
             print(f"Est. completion: {finish_ts.isoformat()}")
-    elif len(active_instances) == 0 and len(completed_instances) > 0:
+    elif not active_instances and len(completed_instances) == total_instances > 0:
         print(f"\nAll instances completed!")
 
         # Calculate total time and average
@@ -967,6 +955,8 @@ def main():
         action="store_true",
         help="Track evaluation throughput (match 'evaluated: ...')",
     )
+    parser.add_argument("--target", type=float, default=27.553164541,
+                        help="Emitted gates in billions (default: 27.553164541)")
     args = parser.parse_args()
 
     # Determine mode (mutually exclusive flags)
@@ -985,8 +975,9 @@ def main():
         MODE = "auto"
 
     window_sec = float(os.environ.get("WINDOW_SEC", "30"))
-    # Fixed target: each Groth16 instance requires exactly this many gates
-    target_gates = 11_174_708_821
+    target_gates = round(args.target * 1_000_000_000)
+    if target_gates <= 0:
+        parser.error("--target must be positive")
 
     try:
         tail_file(args.logfile, target_gates, window_sec)

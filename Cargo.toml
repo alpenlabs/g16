@@ -1,5 +1,5 @@
 [workspace]
-members = ["g16ckt", "g16gen", "verify", "g16check", "pipeline"]
+members = ["g16ckt", "g16fixtures", "g16gen", "verify", "g16check", "pipeline"]
 resolver = "3"
 
 [profile.flamegraph]

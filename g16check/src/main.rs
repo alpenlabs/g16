@@ -1,7 +1,6 @@
 use ahash::{HashMap, HashMapExt, HashSet};
 use ckt_fmtv5_types::v5::a::reader::{CircuitReaderV5a, verify_v5a_checksum};
 use cynosure::hints::unlikely;
-use fixedbitset::FixedBitSet;
 use indicatif::ProgressBar;
 
 #[monoio::main]
@@ -17,10 +16,6 @@ async fn main() {
         "checksum verification failed"
     );
     let mut reader = CircuitReaderV5a::open(path).unwrap();
-    let mut available_wires = FixedBitSet::with_capacity(2usize.pow(34));
-    for i in 0..reader.header().primary_inputs + 2 {
-        available_wires.insert(i as usize);
-    }
     let pb = ProgressBar::new(reader.header().total_gates());
     let mut wire_map = HashMap::new();
     let mut cur: u64 = 0;
@@ -64,7 +59,6 @@ async fn main() {
                     block.in1[i], block.in2[i], block.out[i]
                 );
             }
-            available_wires.insert(block.out[i] as usize);
             wire_map.insert(block.out[i], block.credits[i]);
             cur += 1;
         }

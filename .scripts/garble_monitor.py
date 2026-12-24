@@ -34,7 +34,7 @@ RE_EVALUATE = re.compile(
 )
 
 # Phase completion patterns
-RE_GARBLE_DONE = re.compile(r'garbling:\s+in\s+(?P<time>[\d\.]+)s')
+RE_GARBLE_DONE = re.compile(r'\bgarbling:\s+in\s+(?P<time>[\d\.]+)s')
 RE_REGARBLE_DONE = re.compile(r'regarbling:\s+in\s+(?P<time>[\d\.]+)s')
 RE_EVALUATE_DONE = re.compile(r'evaluation:\s+in\s+(?P<time>[\d\.]+)s')
 
@@ -386,12 +386,14 @@ def main():
     parser.add_argument(
         "--target",
         type=float,
-        default=11.175,
-        help="Target gates in billions (default: 11.175)"
+        default=27.553164541,
+        help="Emitted gates in billions (default: 27.553164541)"
     )
     args = parser.parse_args()
 
-    target_gates = int(args.target * 1_000_000_000)
+    target_gates = round(args.target * 1_000_000_000)
+    if target_gates <= 0:
+        parser.error("--target must be positive")
 
     try:
         tail_file(args.logfile, target_gates, args.window)

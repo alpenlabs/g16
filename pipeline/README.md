@@ -1,78 +1,71 @@
 # g16-pipeline
 
-Generates a v5c boolean circuit (`v5c.ckt`) for the SP1 Groth16 verifier of a specific program, given the program's 32-byte vkey hash.
+The integration default is the BLS12-381 SP1 verifier for the [odd-popcount development fixture](../g16fixtures/fixtures/odd-popcount/). It requires explicit `--allow-fixtures` consent. Production keys are disabled. The external guest commits 36 raw bytes and uses BLAKE3. The program key, recursion root and Groth16 wrapper key have distinct roles.
 
-The pipeline does, in order:
+## Prepare the public example
 
-1. Synthesize `compile_time.json` from the vkey hash + SP1 v6 standard constants.
-2. `g16gen generate` → v5a circuit (subprocess).
-3. `ckt-lvl::prealloc` → v5c circuit (in-process lib call).
-
-The resulting v5c is unvalidated by this tool — exercising it against a real proof is the responsibility of the downstream consumer.
-
-## Usage
-
-From the `g16/` workspace:
+Run from the workspace root. Use a fresh directory on the intended volume. These commands extract public inputs and verify the supplied SDK proof natively. They do not generate a circuit.
 
 ```sh
-cargo run -p g16-pipeline --release -- gen --vkey /path/to/vk.bin
+export FIXTURE="$PWD/g16fixtures/fixtures/odd-popcount"
+export OUT=/path/to/fresh-directory
+mkdir "$OUT"
+python3 - <<'PY'
+import json, os, pathlib
+out = pathlib.Path(os.environ['OUT'])
+v = json.loads((pathlib.Path(os.environ['FIXTURE']) / 'vectors.json').read_text())
+(out / 'program.bin').write_bytes(bytes(v['program_vk_hash']))
+(out / 'root.bin').write_bytes(bytes(v['vk_root']))
+(out / 'values.bin').write_bytes(bytes(v['m']['values']))
+PY
+cargo build --locked --release -p g16gen
+GEN="$PWD/target/release/g16gen"
+(
+    cd "$OUT" &&
+    "$GEN" sp1-config --allow-fixtures program.bin "$FIXTURE/groth16_vk.bin" root.bin "$FIXTURE/m.proof" values.bin &&
+    "$GEN" write-input-bits --allow-fixtures run_time.json
+)
 ```
 
-Outputs land in `./pipeline-runs/run-YYYYMMDD-HHMMSS/`. A `pipeline-runs/latest` symlink (unix) points to the most recent successful run.
+Use case `n` and `n.proof` together in a second fresh directory for the other proof. Both produce the same canonical `compile_time.json`. The runtime JSON holds the message and compressed proof in the [generator's wire order](../g16gen/README.md#bls12-381-sp1-preflight-and-generation).
 
-### Flags
+## Generate
 
-| Flag                  | Default         | Notes                                                                                     |
-| --------------------- | --------------- | ----------------------------------------------------------------------------------------- |
-| `--vkey <path>`       | required        | Binary file containing the 32-byte SP1 program vkey hash (raw output of `bytes32_raw()`). |
-| `--runs-dir <path>`   | `pipeline-runs` | Parent directory for run folders. Env: `G16_PIPELINE_RUNS`.                               |
-| `--keep-intermediate` | off             | Keep `g16.ckt` (large v5a). Other files are kept regardless.                              |
+**Large run.** The measured 27,553,164,541 emitted gates imply about 77 GiB for the credit file, 427 GiB for v5a and 312 GiB for v5c. Allow at least 815 GiB plus free space for overhead. The preflight alone needs tens of GiB of memory. The pipeline never accepts an earlier run's credit file.
 
-### Run directory layout
-
-```
-pipeline-runs/run-20260513-152412/
-├── v5c.ckt              ← the deliverable
-├── compile_time.json
-├── g16.ckt              ← deleted on success unless --keep-intermediate
-└── summary.txt          ← per-step durations
+```sh
+cargo run --locked --release -p g16-pipeline -- gen --allow-fixtures \
+  --vkey "$OUT/program.bin" --groth16-vk "$FIXTURE/groth16_vk.bin" \
+  --vk-root "$OUT/root.bin" --runs-dir "$OUT/runs" --keep-intermediate
 ```
 
-On failure: nothing is cleaned, `latest` is not updated.
+The generator validates the original gnark key and its canonical conversion, the 32-byte program key and the 32-byte recursion root. The exit code and nonce are zero. The pipeline builds the locked release generator once in the workspace and runs that executable in a new directory, records `counts.json`, then calls `generate` once. Generation performs its own exact preflight, writes one credit file and checks every pass. The pipeline checks `preflight.json`, v5a header, terminal wire and checksum before preallocation. It checks v5c, including the scratch peak and the final AND’s remapped output, before updating `latest` on Unix.
 
-**Note**: Runs should not be done in parallel in the same `runs_dir` in order to avoid unexpected behavior or failed runs.
+The default output is `pipeline-runs/run-YYYYMMDD-HHMMSS/`. Set `--runs-dir` or `G16_PIPELINE_RUNS` to change the parent. Keep one job per parent. On success `--keep-intermediate` retains `g16.ckt` and `credits.u24`. On failure the run directory retains diagnostics and partial outputs. Timings and paths belong to `summary.txt`.
 
-## Requirements on the SP1 program
+## Verify
 
-These are properties of the verifier circuit (baked in by `g16gen`), not of the pipeline. The pipeline does not check them; the constraints surface downstream when proofs are run against the resulting circuit.
+An independent clean build with pinned inputs must reproduce the manifest digest before acceptance. Supply the trusted BLAKE3 digest from that comparison as `EXPECTED`. A digest from the untrusted run itself cannot establish the circuit's identity.
 
-### `sp1-zkvm` must be built with the `blake3` feature
-
-The g16 verifier circuit hashes `public_values` with blake3 (`g16ckt/src/gadgets/groth16.rs`). By default `sp1-zkvm` hashes them with SHA-256, so any proof generated without the blake3 feature will be rejected by the circuit.
-
-Enable the feature in the **SP1 program's** `Cargo.toml` (the guest, not the host/script):
-
-```toml
-[dependencies]
-sp1-zkvm = { ..., features = ["blake3"] }
+```sh
+cargo run --locked --release -p verify -- --allow-fixtures --expected-manifest "$EXPECTED" \
+  "$OUT/runs/latest/v5c.ckt" "$OUT/program.bin"
 ```
 
-This is a feature on `sp1-zkvm` (the guest entrypoint). At guest init it sets `PUBLIC_VALUES_HASHER = blake3::Hasher::new()` instead of `Sha256::new()` (`sp1-zkvm/src/lib.rs`).
+`manifest.json` is compact UTF-8 JSON with lexicographically sorted keys and no trailing newline. It binds the fixture and SP1 revision, SHA-256 of the external guest entry point and its ELF, both VK encodings, program key, recursion root, fixed fields, framing, digest convention, input order, canonical configuration, CKT revisions, dimensions, output slot and a streamed BLAKE3 digest of the whole v5c file. Verification checks the supplied pin, regenerates these bytes from the fixture pins and the checked file, and compares them exactly. The checks establish artifact identity. Proof evaluation remains a separate step.
 
-### `public_values` must be exactly 36 bytes
+## Reproduce and execute the fixture
 
-`g16gen` hard-codes `INPUT_MESSAGE_LEN = 36` (`g16gen/src/circuit_args.rs`). Programs committing a different number of bytes need a g16gen change to parameterize the input length, or the circuit they produce will not match the proof shape.
+Use two independent, clean generation directories and the same locked source, toolchain and pinned public parameters. Run them sequentially. Before reusing disk space, retain the small configs, reports and manifest outside the run directory. Record the command, revision, time, peak memory and file sizes for each run. Require byte-identical manifests and matching whole-file `v5c_blake3` values. Use the first trusted manifest's BLAKE3 digest as `EXPECTED` for the second run. Never take the pin from the file under test.
 
-## Producing `vk.bin`
+For the retained second run, use a stable directory with no concurrent writes. This manual test rechecks the manifest and v5c via `verify`, checks the retained v5a with `g16check` and feeds one pass over v5c to six independent CKT cleartext tasks. All checks use public development parameters. The test reads hundreds of GiB and does not generate a new circuit.
 
-A binary file containing the 32 raw bytes of the SP1 program's verifying-key hash. This is what `sp1_sdk::HashableKey::bytes32_raw()` returns — see the [sp1-sdk docs](https://docs.rs/sp1-sdk) and the SP1 [getting-started guide](https://docs.succinct.xyz/) for setting up a prover client and `setup`-ing your ELF.
-
-```rust
-use sp1_sdk::{HashableKey, Prover, ProverClient, ProvingKey};
-
-let prover = ProverClient::from_env().await;
-let pk = prover.setup(MY_PROGRAM_ELF).await.unwrap();
-std::fs::write("vk.bin", pk.verifying_key().bytes32_raw()).unwrap();
+```bash
+set -eo pipefail
+G16_ALLOW_FIXTURES=1 G16_RUN_DIR="$OUT/runs/latest" G16_EXPECTED_MANIFEST="$EXPECTED" \
+  cargo test --locked --release -p g16gen --test input_bits -- \
+  --ignored --exact verified_sp1_artifact --color never --nocapture | tee "$OUT/acceptance.log"
+grep -F 'test result: ok. 1 passed' "$OUT/acceptance.log"
 ```
 
-`setup` does not generate a proof — only deriving the verifying key — so this is fast even for large programs.
+Expect `true, true, false, false, false, false` for M, N, M's proof on N, N's proof on M, M with its first message bit flipped, and M with A's sort bit flipped. The normal `input_bits` tests check those six native verdicts, all 1,824 bits per CLI output and the cleartext runner on a tiny circuit. The [raw circuit checks](../g16gen/measurements/README.md) run separately. An error at any stage fails acceptance.

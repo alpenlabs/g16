@@ -1,10 +1,14 @@
 # Groth16 Boolean Verifier Circuit
 
-This repository represents the **SP1 v6** Groth16 proof verifier as a boolean circuit. A `pipeline` crate drives the end-to-end flow from an SP1 program vkey hash to a v5c boolean circuit ready for downstream use. The v5a/v5c circuit formats are defined in the [alpenlabs/ckt](https://github.com/alpenlabs/ckt) repository.
+This repository represents the **SP1 BLS12-381** Groth16 proof verifier as a boolean circuit. A `pipeline` crate drives the end-to-end flow from pinned SP1 parameters to a v5c boolean circuit ready for downstream use. The v5a/v5c circuit formats are defined in the [alpenlabs/ckt](https://github.com/alpenlabs/ckt) repository.
+
+The CKT revision in `Cargo.lock` uses 36-bit wire IDs for v5a (version `0x07`).
+Regenerate older v5a files and use the same CKT revision for generation,
+validation and preallocation. The v5c format is unchanged.
 
 ## Project Structure
 
-pipeline - End-to-end driver: SP1 program vkey hash → v5c boolean circuit (the entry point)
+pipeline - End-to-end driver: SP1 parameters → v5c boolean circuit (the entry point)
 
 circuit_component_macro - macro component used by g16ckt
 
@@ -12,23 +16,15 @@ g16ckt - Binary circuit implementation of groth16 verifier
 
 g16gen - Represent binary circuit as in v5a format
 
-verify - Verify integrity of v5a file
+verify - Verify the v5c file and the BLS12-381 manifest
 
 g16check - Walk a v5a circuit and validate wire lifetimes
 
 ## Getting Started
 
-The `pipeline` crate is the main entry point. Given a 32-byte SP1 program vkey hash, it generates the SP1 Groth16 verifier as a v5c boolean circuit:
+The [pipeline guide](pipeline/README.md) shows how to prepare BLS12-381 inputs from the public SP1 odd-popcount example, generate the circuit and check its manifest. The pipeline requires `--allow-fixtures` and accepts only the pinned development parameters.
 
-```bash
-cargo run -p g16-pipeline --release -- gen --vkey /path/to/vk.bin
-```
-
-Note: This requires around 44 GB of RAM to run unthrottled.
-
-Output lands in `./pipeline-runs/run-YYYYMMDD-HHMMSS/v5c.ckt`. See [`pipeline/README.md`](pipeline/README.md) for flags, how to produce `vk.bin`, and the SP1 program requirements (the guest must enable the `sp1-zkvm` `blake3` feature, and `public_values` must be 36 bytes).
-
-For the lower-level v5a generation commands invoked by the pipeline, see [`g16gen/README.md`](g16gen/README.md).
+Start with the small input example. A full generation needs about 815 GiB plus disk headroom and tens of GiB of memory. See the [lower-level generator commands](g16gen/README.md) for sizing and input order.
 
 ## Acknowledgements
 

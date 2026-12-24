@@ -1,5 +1,4 @@
-// Groth16-based gate-count example emitting the JSON schema used by CI badges.
-// Modeled after examples/groth16_mpc.rs, but focused on counting and JSON output.
+//! Count gates for a typed BLS12-381 Groth16 proof using a test-only setup.
 
 use std::env;
 
@@ -8,7 +7,7 @@ use g16ckt::{
     Groth16VerifyInput,
     ark::{self, CircuitSpecificSetupSNARK, SNARK, UniformRand},
     circuit::{CircuitBuilder, StreamingResult},
-    groth16_verify, groth16_verify_compressed,
+    groth16_verify,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -65,17 +64,14 @@ impl<F: ark::PrimeField> ark::ConstraintSynthesizer<F> for DummyCircuit<F> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let json_output = args.iter().any(|a| a == "--json");
-    let is_compressed = args.iter().any(|a| a == "--compressed");
+    assert!(
+        args.iter().skip(1).all(|a| a == "--json"),
+        "usage: groth16_gc_gate_count [--json]"
+    );
     if !json_output {
         println!(
-            "Running Groth16 gate-count example: k={}, constraints={}, mode={}",
-            K,
-            1 << K,
-            if is_compressed {
-                "compressed"
-            } else {
-                "uncompressed"
-            }
+            "Running typed BLS12-381 Groth16 gate count with {} constraints",
+            1 << K
         );
     }
 
@@ -90,34 +86,22 @@ fn main() {
         num_constraints: 1 << K,
     };
 
-    let (pk, vk) = ark::Groth16::<ark::Bn254>::setup(circuit, &mut rng).unwrap();
+    let (pk, vk) = ark::Groth16::<ark::Bls12_381>::setup(circuit, &mut rng).unwrap();
     let c_val = circuit.a.unwrap() * circuit.b.unwrap();
-    let proof = ark::Groth16::<ark::Bn254>::prove(&pk, circuit, &mut rng).unwrap();
+    let proof = ark::Groth16::<ark::Bls12_381>::prove(&pk, circuit, &mut rng).unwrap();
 
-    // Construct input once, then choose uncompressed vs compressed execution
     let verify = Groth16VerifyInput {
         public: vec![c_val],
         a: proof.a.into_group(),
         b: proof.b.into_group(),
         c: proof.c.into_group(),
-        vk: vk.clone(),
     };
 
-    let (verified, gate_count) = if is_compressed {
-        // Compressed path includes decompression gadgets; allocate more gates
-        let result: StreamingResult<_, _, bool> = CircuitBuilder::streaming_execute(
-            verify.compress(),
-            160_000,
-            groth16_verify_compressed,
-        );
-
-        (result.output_value, result.gate_count)
-    } else {
-        let result: StreamingResult<_, _, bool> =
-            CircuitBuilder::streaming_execute(verify, 160_000, groth16_verify);
-
-        (result.output_value, result.gate_count)
-    };
+    let result: StreamingResult<_, _, bool> =
+        CircuitBuilder::streaming_execute(verify, 160_000, |ctx, wires| {
+            groth16_verify(ctx, wires, &vk).unwrap()
+        });
+    let (verified, gate_count) = (result.output_value, result.gate_count);
 
     let total_gates = gate_count.total_gate_count();
     let nonfree_gates = gate_count.nonfree_gate_count();
@@ -136,7 +120,7 @@ fn main() {
                 "breakdown": gate_count.0
             },
             "verification_result": verified,
-            "compressed": is_compressed
+            "compressed": false
         });
         println!("{}", serde_json::to_string_pretty(&output).expect("json"));
     } else {
@@ -145,13 +129,5 @@ fn main() {
         println!("free:     {}", free_gates);
         println!("total:    {}", total_gates);
         println!("verified: {}", verified);
-        println!(
-            "mode:     {}",
-            if is_compressed {
-                "compressed"
-            } else {
-                "uncompressed"
-            }
-        );
     }
 }

@@ -2,11 +2,11 @@
 
 The g16ckt crate is a snapshot of [BitVM/garbled-snark-verifier](https://github.com/BitVM/garbled-snark-verifier) from the BitVM Alliance with audit fixes and SP1 verifier integration added on top.
 
-A streaming implementation of a Groth16 verifier expressed as a boolean circuit over BN254. It targets large, real‑world verifier circuits while keeping memory bounded via a two‑pass streaming architecture.
+A streaming implementation of a Groth16 verifier expressed as a boolean circuit over BLS12-381. It targets large, real‑world verifier circuits while keeping memory bounded via a two‑pass streaming architecture.
 
 **Background**
 
-- **What:** Encode a SNARK verifier (Groth16 on BN254) as a boolean circuit. The verifier’s elliptic‑curve and pairing arithmetic is expressed with reusable gadgets (Fq/Fr/Fq2/Fq6/Fq12, G1/G2, Miller loop, final exponentiation).
+- **What:** Encode a SNARK verifier (Groth16 on BLS12-381) as a boolean circuit. The verifier’s elliptic‑curve and pairing arithmetic is expressed with reusable gadgets (Fq/Fr/Fq2/Fq6/Fq12, G1/G2, Miller loop, final exponentiation).
 - **How:**
   - Keep field arithmetic in Montgomery form to minimize reductions and wire width churn; convert only at the edges when needed.
   - Run a two‑phase streaming pipeline: first collect a compact “shape” of wire lifetimes (credits), then execute once with precise allocation and immediate reclamation.
@@ -26,7 +26,7 @@ A streaming implementation of a Groth16 verifier expressed as a boolean circuit 
 
 - `src/core`: fundamental types and logic (`WireId`, `Gate`, `GateType`).
 - `src/circuit`: streaming builder, `Execute` mode, finalization, and tests.
-- `src/gadgets`: reusable gadgets: `bigint/u254`, BN254 fields and groups, pairing ops, and `groth16` verifier composition.
+- `src/gadgets`: reusable gadgets: `bigint`, BLS12-381 fields and groups, pairing ops, and `groth16` verifier composition.
 - `src/math`: focused math helpers (Montgomery helpers).
 - `../circuit_component_macro/`: proc‑macro crate backing `#[component]` ergonomics; trybuild tests live under `tests/`.
 
@@ -78,7 +78,7 @@ See `../circuit_component_macro/` for details and compile‑time tests.
 
 - Groth16 verifier gadget implemented and covered by deterministic tests (true/false cases) using arkworks fixtures.
 - `Execute` mode is implemented with integration tests.
-- BN254 gadget suite: Fq/Fr/Fq2/Fq6/Fq12 arithmetic, G1/G2 group ops, Miller loop, and final exponentiation in Montgomery form.
+- The BLS12-381 gadgets cover Fr inputs, base and extension field arithmetic, G1/G2 group ops, Miller loop, and final exponentiation in Montgomery form.
 - Component macro crate is integrated; trybuild tests validate signatures and errors.
 
 ## Architecture Overview
@@ -87,11 +87,24 @@ See `../circuit_component_macro/` for details and compile‑time tests.
 src/
 ├── core/                 # WireId, Gate, GateType
 ├── circuit/              # Streaming builder, Execute mode, finalization, tests
-├── gadgets/              # Basic, bigint/u254, BN254 fields, groups, pairing, Groth16
+├── gadgets/              # Basic, bigint, BLS12-381 fields, groups, pairing, Groth16
 └── math/                 # Montgomery helpers and small math utils
 
 ../circuit_component_macro/  # #[component] proc‑macro + tests
 ```
+
+## Verifier inputs
+
+`groth16_verify` takes typed public scalars and proof points plus a trusted
+BLS12-381 verifying key. `groth16_verify_compressed_over_raw_public_input`
+takes 36 public bytes and a 192-byte compressed proof with a folded key.
+Both reject a final prepared input at infinity, even if the pairing matches.
+Use `gadgets::groth16` or `gadgets::groth16_bls12_381` for either function.
+
+The `groth16_gc_gate_count` example measures a typed test proof with a
+deterministic setup. For per-operation BLS counts, use the
+[generator measurements](../g16gen/README.md#commands), for example
+`cargo run --locked --release -p g16gen -- measure --counts-only bls12-381-fq-double`.
 
 ## Testing
 
@@ -101,8 +114,8 @@ Run the test suite to verify component functionality:
 # All unit/integration/macro tests
 cargo test --workspace --all-targets
 
-# Focus on Groth16 tests with output
-RUST_BACKTRACE=1 cargo test test_groth16_verify -- --nocapture
+# Focus on the native BLS proof and its public input
+cargo test --locked -p g16ckt --test arkworks_bls12_381
 
 # Release mode for heavy computations
 cargo test --release

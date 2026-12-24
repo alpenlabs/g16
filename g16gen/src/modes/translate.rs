@@ -1,22 +1,28 @@
-use std::{num::NonZero, path::PathBuf, str::FromStr};
+use std::path::PathBuf;
 
-use ckt_fmtv5_types::{
-    GateType,
-    v5::{
-        self,
-        a::{GateV5a, writer::CircuitWriterV5a},
-    },
-};
-use ckt_lvl::types::CompactWireId;
+use ckt_fmtv5_types::v5::a::{GateV5a, writer::CircuitWriterV5a};
 use cynosure::site_d::ringbuf::{Producer, RingBuf};
-use g16ckt::{
-    Gate as SourceGate, GateType as SourceGateType, WireId, circuit::CircuitMode,
-    storage::Credits as SourceCredits,
-};
-use indicatif::ProgressBar;
+use g16ckt::WireId;
 use kanal::{Sender, bounded_async};
 use monoio::{FusionDriver, RuntimeBuilder, select};
 
+// Keep the dense translator as an independent test oracle for small circuits.
+// The verifier uses bounded replay and streams credits to the same GateWriter.
+#[cfg(test)]
+use ckt_fmtv5_types::{GateType, v5};
+#[cfg(test)]
+use ckt_lvl::types::CompactWireId;
+#[cfg(test)]
+use g16ckt::{
+    Gate as SourceGate, GateType as SourceGateType, circuit::CircuitMode,
+    storage::Credits as SourceCredits,
+};
+#[cfg(test)]
+use indicatif::ProgressBar;
+#[cfg(test)]
+use std::{num::NonZero, str::FromStr};
+
+#[cfg(test)]
 pub struct TranslationMode {
     creds: Vec<u32>,
     next_normalized_id: u64,
@@ -25,11 +31,16 @@ pub struct TranslationMode {
     _false_wire_id: CompactWireId, // Normalized ID for FALSE
     true_wire_id: CompactWireId,   // Normalized ID for TRUE (our ONE wire)
     pb: ProgressBar,
+    writer: GateWriter,
+}
+
+pub(crate) struct GateWriter {
     prod: Producer<GateV5a>,
     stop: Option<Sender<()>>,
     writer_handle: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for TranslationMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TranslationMode")
@@ -38,6 +49,7 @@ impl std::fmt::Debug for TranslationMode {
     }
 }
 
+#[cfg(test)]
 impl CircuitMode for TranslationMode {
     type WireValue = bool; // We don't store values, just translate
     type CiphertextAcc = ();
@@ -70,10 +82,9 @@ impl CircuitMode for TranslationMode {
     }
 }
 
-impl TranslationMode {
-    pub async fn new(
-        creds: Vec<u32>,
-        path: &str,
+impl GateWriter {
+    pub(crate) fn new(
+        path: PathBuf,
         primary_inputs: u64,
         outputs: Vec<WireId>,
         memo: [u8; 32],
@@ -81,9 +92,6 @@ impl TranslationMode {
         let (prod, mut cons) = RingBuf::new(2usize.pow(16)).split();
         let (stop_tx, stop_rx) = bounded_async::<()>(1);
 
-        let pb = ProgressBar::new(creds.len() as u64);
-
-        let path = PathBuf::from_str(path).unwrap();
         let thread_handle = std::thread::spawn(move || {
             RuntimeBuilder::<FusionDriver>::new()
                 .enable_all()
@@ -108,19 +116,60 @@ impl TranslationMode {
                         }
                     }
 
+                    // The producer can enqueue between polling an empty ring and
+                    // observing stop. No more gates can arrive after stop.
+                    while let Some(gate) = cons.try_pop() {
+                        writer.write_gate(gate).await.unwrap();
+                    }
                     writer.finalize().await.unwrap();
                 })
         });
 
+        Self {
+            prod,
+            stop: Some(stop_tx.to_sync()),
+            writer_handle: Some(thread_handle),
+        }
+    }
+
+    pub(crate) fn push(&mut self, gate: GateV5a) {
+        while self.prod.try_push(gate).is_err() {
+            assert!(
+                !self.writer_handle.as_ref().unwrap().is_finished(),
+                "v5a writer stopped"
+            );
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        self.writer_handle.take().unwrap().join().unwrap();
+    }
+}
+
+#[cfg(test)]
+impl TranslationMode {
+    pub async fn new(
+        creds: Vec<u32>,
+        path: &str,
+        primary_inputs: u64,
+        outputs: Vec<WireId>,
+        memo: [u8; 32],
+    ) -> Self {
+        let pb = ProgressBar::new(creds.len() as u64);
+        let writer = GateWriter::new(
+            PathBuf::from_str(path).unwrap(),
+            primary_inputs,
+            outputs,
+            memo,
+        );
         let mut mode = Self {
             creds,
             pb,
             next_normalized_id: 0,
             _false_wire_id: CompactWireId::from_u64(0),
             true_wire_id: CompactWireId::from_u64(1),
-            prod,
-            stop: Some(stop_tx.to_sync()),
-            writer_handle: Some(thread_handle),
+            writer,
         };
 
         // Reserve normalized IDs for constants
@@ -131,8 +180,7 @@ impl TranslationMode {
     }
 
     pub fn finish(&mut self) {
-        self.stop.take().unwrap().send(()).unwrap();
-        self.writer_handle.take().unwrap().join().unwrap();
+        self.writer.finish();
         self.pb.finish();
     }
 
@@ -156,11 +204,7 @@ impl TranslationMode {
             credits: self.creds[out.to_u64() as usize],
             gate_type,
         };
-        loop {
-            if self.prod.try_push(gate).is_ok() {
-                break;
-            }
-        }
+        self.writer.push(gate);
         self.pb.inc(1);
     }
 

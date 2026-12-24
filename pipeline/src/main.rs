@@ -1,5 +1,5 @@
-mod config;
-mod proof;
+#[path = "../../verify/src/manifest.rs"]
+mod manifest;
 mod run_dir;
 mod steps;
 
@@ -9,9 +9,10 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use run_dir::{RunDir, StepTiming, cleanup_intermediates, update_latest_symlink, write_summary};
+use serde_json::Value;
 use tracing::{error, info};
 
 #[derive(Parser, Debug)]
@@ -29,6 +30,15 @@ enum Cmd {
         /// (the raw output of `sp1_sdk::HashableKey::bytes32_raw()`).
         #[arg(long)]
         vkey: PathBuf,
+        /// Original gnark wrapper VK, separate from the program key.
+        #[arg(long)]
+        groth16_vk: PathBuf,
+        /// 32-byte recursion VK root.
+        #[arg(long)]
+        vk_root: PathBuf,
+        /// Consent to the pinned development-only SP1 fixture.
+        #[arg(long)]
+        allow_fixtures: bool,
         /// Parent directory under which a timestamped run dir is created.
         #[arg(long, env = "G16_PIPELINE_RUNS", default_value = "pipeline-runs")]
         runs_dir: PathBuf,
@@ -46,9 +56,20 @@ async fn main() {
     let result = match cli.cmd {
         Cmd::Gen {
             vkey,
+            groth16_vk,
+            vk_root,
+            allow_fixtures,
             runs_dir,
             keep_intermediate,
-        } => run_gen(vkey, runs_dir, keep_intermediate).await,
+        } => {
+            if allow_fixtures {
+                run_gen(vkey, (groth16_vk, vk_root), runs_dir, keep_intermediate).await
+            } else {
+                Err(anyhow::anyhow!(
+                    "BLS development parameters require --allow-fixtures"
+                ))
+            }
+        }
     };
 
     if let Err(e) = result {
@@ -57,7 +78,12 @@ async fn main() {
     }
 }
 
-async fn run_gen(vkey_path: PathBuf, runs_dir: PathBuf, keep_intermediate: bool) -> Result<()> {
+async fn run_gen(
+    vkey_path: PathBuf,
+    keys: (PathBuf, PathBuf),
+    runs_dir: PathBuf,
+    keep_intermediate: bool,
+) -> Result<()> {
     let total_start = Instant::now();
 
     let vkey_path = fs::canonicalize(&vkey_path)
@@ -74,7 +100,7 @@ async fn run_gen(vkey_path: PathBuf, runs_dir: PathBuf, keep_intermediate: bool)
 
     let mut timings: Vec<StepTiming> = Vec::new();
 
-    let success = match drive_gen(&vkey_path, &run, &mut timings).await {
+    let success = match drive_gen(&vkey_path, keys, &run, &mut timings).await {
         Ok(()) => true,
         Err(e) => {
             error!(error = %e, "pipeline failed");
@@ -97,10 +123,34 @@ async fn run_gen(vkey_path: PathBuf, runs_dir: PathBuf, keep_intermediate: bool)
     Ok(())
 }
 
-async fn drive_gen(vkey_path: &Path, run: &RunDir, timings: &mut Vec<StepTiming>) -> Result<()> {
+async fn drive_gen(
+    vkey_path: &Path,
+    keys: (PathBuf, PathBuf),
+    run: &RunDir,
+    timings: &mut Vec<StepTiming>,
+) -> Result<()> {
     let t = Instant::now();
-    let compile = proof::load_from_vkey_file(vkey_path)?;
-    config::write_compile_time_json(&run.compile_time_json(), &compile)?;
+    ensure!(
+        vkey_path.metadata()?.len() == 32,
+        "expected a 32-byte program VK hash"
+    );
+    let program = fs::read(vkey_path)?;
+    let bin = steps::build_g16gen()?;
+    let (key, root) = keys;
+    let key = fs::canonicalize(key)?;
+    let root = fs::canonicalize(root)?;
+    steps::run_g16gen(
+        &bin,
+        &run.root,
+        &[
+            "sp1-config",
+            "--allow-fixtures",
+            vkey_path.to_str().context("invalid program key path")?,
+            key.to_str().context("invalid wrapper key path")?,
+            root.to_str().context("invalid VK root path")?,
+        ],
+        None,
+    )?;
     timings.push(StepTiming {
         name: "synth-config",
         duration: t.elapsed(),
@@ -108,10 +158,47 @@ async fn drive_gen(vkey_path: &Path, run: &RunDir, timings: &mut Vec<StepTiming>
 
     let t = Instant::now();
     info!("step 1/3: g16gen generate");
-    steps::run_g16gen("generate", &run.compile_time_json(), &run.root)?;
-    if !run.v5a_ckt().exists() {
-        bail!("g16gen generated no v5a at {:?}", run.v5a_ckt());
-    }
+    let config = fs::read(run.compile_time_json())?;
+    ensure!(
+        blake3::hash(&config).to_string() == manifest::CONFIG,
+        "unrecognized fixture config"
+    );
+    steps::run_g16gen(
+        &bin,
+        &run.root,
+        &[
+            "measure",
+            "--counts-only",
+            "bls12-381-sp1",
+            "--allow-fixtures",
+        ],
+        Some("counts.json"),
+    )?;
+    let counts: Value = serde_json::from_slice(&fs::read(run.root.join("counts.json"))?)?;
+    let generator = blake3::Hasher::new()
+        .update_reader(fs::File::open(&bin)?)?
+        .finalize();
+    ensure!(
+        counts["generator_blake3"] == generator.to_string(),
+        "generator changed during sizing"
+    );
+    steps::run_g16gen(
+        &bin,
+        &run.root,
+        &[
+            "generate",
+            "--allow-fixtures",
+            "compile_time.json",
+            "counts.json",
+        ],
+        Some("preflight.json"),
+    )?;
+    let report: Value = serde_json::from_slice(&fs::read(run.root.join("preflight.json"))?)?;
+    ensure!(
+        config == fs::read(run.compile_time_json())?,
+        "config changed during generation"
+    );
+    steps::check_preflight(&run.v5a_ckt(), &counts, &report, &program)?;
     timings.push(StepTiming {
         name: "g16gen-generate",
         duration: t.elapsed(),
@@ -119,31 +206,80 @@ async fn drive_gen(vkey_path: &Path, run: &RunDir, timings: &mut Vec<StepTiming>
 
     let t = Instant::now();
     info!("step 2/3: verify");
-    match steps::verify(&run.v5a_ckt()).await {
-        Ok(true) => {
-            timings.push(StepTiming {
-                name: "verify",
-                duration: t.elapsed(),
-            });
-        }
-        Ok(false) => {
-            bail!("verification failed for {:?}", run.v5a_ckt());
-        }
-        Err(_) => {
-            bail!(
-                "verification could not be completed for {:?}",
-                run.v5a_ckt()
-            );
-        }
-    }
+    steps::verify(&run.v5a_ckt()).await?;
+    timings.push(StepTiming {
+        name: "verify",
+        duration: t.elapsed(),
+    });
 
     let t = Instant::now();
     info!("step 3/3: ckt-lvl prealloc");
-    steps::prealloc_v5c(&run.v5a_ckt(), &run.v5c_ckt()).await?;
+    let partial = run.root.join("v5c.ckt.partial");
+    steps::prealloc_v5c(&run.v5a_ckt(), &partial).await?;
     timings.push(StepTiming {
         name: "ckt-lvl-prealloc",
         duration: t.elapsed(),
     });
 
+    let t = Instant::now();
+    let bytes = manifest::checked(&partial, &program, Some(&report)).await?;
+    fs::write(run.root.join(manifest::NAME), &bytes)?;
+    info!(manifest_blake3 = %blake3::hash(&bytes), "verified v5c");
+    timings.push(StepTiming {
+        name: "verify-v5c",
+        duration: t.elapsed(),
+    });
+    fs::rename(partial, run.v5c_ckt())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_keys_are_required_together() {
+        let args = ["g16-pipeline", "gen", "--vkey", "vk.bin"];
+        let parse = |more: &[&str]| Cli::try_parse_from(args.iter().chain(more));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--allow-fixtures"]).is_err());
+        assert!(parse(&["--allow-fixtures", "--vk-root", "root"]).is_err());
+        assert!(parse(&["--allow-fixtures", "--groth16-vk", "key"]).is_err());
+        assert!(
+            parse(&[
+                "--groth16-vk",
+                "key",
+                "--vk-root",
+                "root",
+                "--allow-fixtures"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[monoio::test]
+    async fn failure_preserves_the_last_good_run() {
+        let dir = std::env::temp_dir().join(format!("g16-latest-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("previous")).unwrap();
+        std::os::unix::fs::symlink("previous", dir.join("latest")).unwrap();
+        let program = dir.join("vkey");
+        fs::write(&program, [0; 31]).unwrap();
+        assert!(
+            run_gen(
+                program,
+                ("missing".into(), "missing".into()),
+                dir.clone(),
+                false
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_link(dir.join("latest")).unwrap(),
+            Path::new("previous")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

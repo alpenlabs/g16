@@ -29,6 +29,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Reject retired curve symbols and direct dependencies
+        run: |
+          if grep -rniE --exclude-dir=.git --exclude-dir=target --include='*.rs' --include='Cargo.toml' \
+            'bn[-_ ]?(254|128)|fp254|ate_loop_count|mul_by_034' .; then
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
       - name: Set up Rust 1.91 with clippy
         uses: actions-rs/toolchain@v1
         with:

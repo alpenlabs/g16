@@ -1,12 +1,6 @@
 #![allow(non_snake_case)]
 
-use crate::{
-    WireId,
-    gadgets::{
-        bigint::BigIntWires,
-        bn254::{Fp254Impl, Fq, Fq12, G1Projective, G2Projective, fq2::Fq2, fq6::Fq6, fr::Fr},
-    },
-};
+use crate::{WireId, gadgets::bigint::BigIntWires};
 
 impl<const N: usize> WiresObject for [WireId; N] {
     fn to_wires_vec(&self) -> Vec<WireId> {
@@ -126,34 +120,6 @@ impl WiresArity for WireId {
 
 impl WiresArity for () {
     const ARITY: usize = 0;
-}
-
-impl WiresArity for Fq {
-    const ARITY: usize = Self::N_BITS;
-}
-
-impl WiresArity for Fr {
-    const ARITY: usize = Self::N_BITS;
-}
-
-impl WiresArity for Fq2 {
-    const ARITY: usize = Self::N_BITS;
-}
-
-impl WiresArity for Fq6 {
-    const ARITY: usize = Self::N_BITS;
-}
-
-impl WiresArity for Fq12 {
-    const ARITY: usize = Self::N_BITS;
-}
-
-impl WiresArity for G1Projective {
-    const ARITY: usize = Self::N_BITS;
-}
-
-impl WiresArity for G2Projective {
-    const ARITY: usize = Self::N_BITS;
 }
 
 pub trait WiresObject: Sized {
@@ -281,60 +247,6 @@ impl WiresObject for (BigIntWires, BigIntWires, WireId) {
     }
 }
 
-impl WiresObject for (Fq, WireId) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        self.0
-            .to_wires_vec()
-            .into_iter()
-            .chain(std::iter::once(self.1))
-            .collect()
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (self.0.clone_from(wire_gen), self.1.clone_from(wire_gen))
-    }
-}
-
-impl WiresObject for Vec<Fr> {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        self.iter().flat_map(|t| t.to_wires_vec()).collect()
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        self.iter().map(move |fr| fr.clone_from(wire_gen)).collect()
-    }
-}
-
-// Note: (Vec<Fr>, Fq, WireId, Fq, WireId) is handled by the generic tuple macro
-
-impl WiresObject for (Vec<Fr>, G1Projective, G1Projective) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.to_wires_vec());
-        wires.extend(self.1.to_wires_vec());
-        wires.extend(self.2.to_wires_vec());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (
-            self.0.clone_from(wire_gen),
-            self.1.clone_from(wire_gen),
-            self.2.clone_from(wire_gen),
-        )
-    }
-}
-
-impl WiresObject for Vec<G1Projective> {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        self.iter().flat_map(|g| g.to_wires_vec()).collect()
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        self.iter().map(|g| g.clone_from(wire_gen)).collect()
-    }
-}
-
 impl WiresObject for (Vec<BigIntWires>, Vec<WireId>) {
     fn to_wires_vec(&self) -> Vec<WireId> {
         let mut wires = Vec::new();
@@ -348,122 +260,6 @@ impl WiresObject for (Vec<BigIntWires>, Vec<WireId>) {
             self.0.iter().map(|b| b.clone_from(wire_gen)).collect(),
             self.1.clone_from(wire_gen),
         )
-    }
-}
-
-impl WiresObject for (G1Projective, G1Projective) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.to_wires_vec());
-        wires.extend(self.1.to_wires_vec());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (self.0.clone_from(wire_gen), self.1.clone_from(wire_gen))
-    }
-}
-
-impl WiresObject for (G2Projective, G2Projective) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.to_wires_vec());
-        wires.extend(self.1.to_wires_vec());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (self.0.clone_from(wire_gen), self.1.clone_from(wire_gen))
-    }
-}
-
-impl WiresObject for (Vec<G1Projective>, Vec<WireId>) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.iter().flat_map(|g| g.to_wires_vec()));
-        wires.extend(self.1.iter().copied());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (
-            self.0.iter().map(|g| g.clone_from(wire_gen)).collect(),
-            self.1.clone_from(wire_gen),
-        )
-    }
-}
-
-impl WiresObject for (Vec<G2Projective>, Vec<WireId>) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.iter().flat_map(|g| g.to_wires_vec()));
-        wires.extend(self.1.iter().copied());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (
-            self.0.iter().map(|g| g.clone_from(wire_gen)).collect(),
-            self.1.clone_from(wire_gen),
-        )
-    }
-}
-
-impl WiresObject for (Fq12, Fq6) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.to_wires_vec());
-        wires.extend(self.1.to_wires_vec());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (self.0.clone_from(wire_gen), self.1.clone_from(wire_gen))
-    }
-}
-
-impl WiresObject for (Fq12, Fq12) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.to_wires_vec());
-        wires.extend(self.1.to_wires_vec());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (self.0.clone_from(wire_gen), self.1.clone_from(wire_gen))
-    }
-}
-
-impl WiresObject for (Fq12, Fq2, Fq2) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.to_wires_vec());
-        wires.extend(self.1.to_wires_vec());
-        wires.extend(self.2.to_wires_vec());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (
-            self.0.clone_from(wire_gen),
-            self.1.clone_from(wire_gen),
-            self.2.clone_from(wire_gen),
-        )
-    }
-}
-
-// Specific pair needed by tests using (G2Projective, Fq6)
-impl WiresObject for (G2Projective, Fq6) {
-    fn to_wires_vec(&self) -> Vec<WireId> {
-        let mut wires = Vec::new();
-        wires.extend(self.0.to_wires_vec());
-        wires.extend(self.1.to_wires_vec());
-        wires
-    }
-
-    fn clone_from(&self, wire_gen: &mut impl FnMut() -> WireId) -> Self {
-        (self.0.clone_from(wire_gen), self.1.clone_from(wire_gen))
     }
 }
 

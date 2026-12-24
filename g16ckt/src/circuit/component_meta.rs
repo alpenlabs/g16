@@ -92,7 +92,9 @@ impl ComponentMetaBuilder {
                     .get_mut(idx)
                     .expect("internal wire out of bounds");
 
-                *slot += credit.get();
+                *slot = slot
+                    .checked_add(credit.get())
+                    .expect("component credit overflow");
             }
             id => {
                 // Wire ID from outside our isolated mock range - ignore
@@ -204,7 +206,9 @@ impl ComponentMetaTemplate {
                     }
                 }
                 OutputWireType::Internal(internal_index) => {
-                    credits_stack[*internal_index] += credits;
+                    credits_stack[*internal_index] = credits_stack[*internal_index]
+                        .checked_add(*credits)
+                        .expect("component output credit overflow");
                     debug!(
                         "Output wire {output_wire_type:?} is internal at index {internal_index} add credits: {credits}, total is {}",
                         credits_stack[*internal_index]

@@ -78,8 +78,9 @@ pub fn update_latest_symlink(parent: &Path, run: &RunDir) -> Result<()> {
 
     #[cfg(unix)]
     {
-        let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(target, &link)
+        let temp = parent.join(format!(".latest-{}", std::process::id()));
+        std::os::unix::fs::symlink(target, &temp)?;
+        fs::rename(&temp, &link)
             .with_context(|| format!("failed to update 'latest' symlink at {:?}", link))?;
     }
     #[cfg(not(unix))]
@@ -94,10 +95,7 @@ pub fn cleanup_intermediates(run: &RunDir, keep: bool) -> Result<()> {
         return Ok(());
     }
     let _ = fs::remove_file(run.v5a_ckt());
-    // g16gen writes these to its cwd (= run dir); they can be tens of GB and
-    // are not reused across runs.
-    let _ = fs::remove_file(run.root.join("fanout.cache"));
-    let _ = fs::remove_file(run.root.join("outputs.cache"));
+    let _ = fs::remove_file(run.root.join("credits.u24"));
     Ok(())
 }
 

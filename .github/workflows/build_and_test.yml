@@ -37,3 +37,30 @@ jobs:
 
       - name: Run tests
         run: cargo test $CARGOFLAGS
+
+      - name: Run the slow BLS12-381 circuit tests
+        if: github.ref == 'refs/heads/integration/bls12-381'
+        shell: bash
+        run: |
+          for test_name in \
+            gadgets::bls12_381::fq::tests::composed_field_operations_in_one_stream \
+            gadgets::bls12_381::pairing::tests::signed_multi_miller_loop_matches_arkworks \
+            gadgets::bls12_381::pairing::tests::final_exponentiation_matches_arkworks \
+            gadgets::groth16_bls12_381::tests::each_proof_position_must_be_in_the_correct_subgroup
+          do
+            cargo test --locked --release -p g16ckt --lib --all-features -- \
+              --ignored --exact "$test_name" --test-threads=1 --color never \
+              | tee "$RUNNER_TEMP/$test_name.log"
+            grep -Fx "test $test_name ... ok" "$RUNNER_TEMP/$test_name.log"
+          done
+          for test_name in \
+            typed_accepts_product_proof \
+            typed_accepts_rescaled_proof \
+            typed_rejects_changed_scalar \
+            typed_rejects_negated_a
+          do
+            cargo test --locked --release -p g16ckt --all-features --test arkworks_bls12_381 -- \
+              --ignored --exact "$test_name" --test-threads=1 --color never \
+              | tee "$RUNNER_TEMP/$test_name.log"
+            grep -Fx "test $test_name ... ok" "$RUNNER_TEMP/$test_name.log"
+          done
