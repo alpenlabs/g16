@@ -63,11 +63,11 @@ pub fn full_subtracter<C: CircuitContext>(
 }
 
 pub fn selector<C: CircuitContext>(circuit: &mut C, a: WireId, b: WireId, c: WireId) -> WireId {
-    let [d, f, g] = array::from_fn(|_| circuit.issue_wire());
-    circuit.add_gate(Gate::nand(a, c, d));
-    circuit.add_gate(Gate::and_variant(c, b, f, [true, false, true]));
-    circuit.add_gate(Gate::nand(d, f, g));
-    g
+    let [diff, masked, out] = array::from_fn(|_| circuit.issue_wire());
+    circuit.add_gate(Gate::new(GateType::Xor, a, b, diff));
+    circuit.add_gate(Gate::new(GateType::And, c, diff, masked));
+    circuit.add_gate(Gate::new(GateType::Xor, b, masked, out));
+    out
 }
 
 #[component(offcircuit_args = "w")]

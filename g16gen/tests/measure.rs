@@ -25,15 +25,15 @@ fn counts_bls_doubling_without_writing_files() {
         report,
         json!({
             "primary_inputs": 381,
-            "output_ids": (1601..=4641).step_by(8).collect::<Vec<_>>(),
+            "output_ids": (1601..=2741).step_by(3).collect::<Vec<_>>(),
             "source_gates": 1906,
-            "and_gates": 1524,
-            "xor_gates": 2740,
-            "emitted_gates": 4264,
-            "normalized_ids": 4647,
-            "max_normalized_id": 4646,
+            "and_gates": 762,
+            "xor_gates": 1597,
+            "emitted_gates": 2359,
+            "normalized_ids": 2742,
+            "max_normalized_id": 2741,
             "wire_ids_fit_v5a": true,
-            "estimated_fanout_bytes": 18_588,
+            "estimated_fanout_bytes": 10_968,
             "max_fanout": null,
             "peak_scratch_slots": null,
         })
@@ -52,8 +52,8 @@ fn exact_bls_doubling_identifies_config_and_build() {
         blake3::hash(b"bls12-381-fq-double").to_string()
     );
     assert_eq!(report["target"], "bls12-381-fq-double");
-    assert_eq!(report["max_fanout"], 1143);
-    assert_eq!(report["peak_scratch_slots"], 768);
+    assert_eq!(report["max_fanout"], 381);
+    assert_eq!(report["peak_scratch_slots"], 766);
     assert_eq!(report["fanout_fits_v5a"], true);
     assert_eq!(report["scratch_fits_runner"], true);
     assert_eq!(report.get("max_component_credits"), Some(&Value::Null));
@@ -68,7 +68,7 @@ fn bls_doubling_keeps_input_and_output_widths() {
     assert_eq!(exact["primary_inputs"], 381);
     assert_eq!(exact["output_ids"].as_array().unwrap().len(), 381);
     assert_eq!(exact["zero_credit_outputs"], 382);
-    assert_eq!(exact["peak_transient_slots"], 384);
+    assert_eq!(exact["peak_transient_slots"], 383);
     for (key, value) in counts.as_object().unwrap() {
         if !value.is_null() {
             assert_eq!(&exact[key], value, "{key}");
