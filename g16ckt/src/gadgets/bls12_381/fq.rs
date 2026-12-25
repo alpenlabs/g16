@@ -230,7 +230,8 @@ impl Fq {
 
     /// Square a Montgomery residue and retain one factor of R.
     pub fn square_montgomery(circuit: &mut impl CircuitContext, a: &Self) -> Self {
-        Self::mul_montgomery(circuit, a, a)
+        let product = bigint::square(circuit, &a.0);
+        Self::montgomery_reduce(circuit, product)
     }
 
     fn sqrt_exponent() -> BigUint {
