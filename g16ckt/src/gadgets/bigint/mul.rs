@@ -1,21 +1,30 @@
+use std::collections::BTreeMap;
+
 use circuit_component_macro::bn_component;
 use tracing::{debug, trace};
 
-use super::{BigIntWires, BigUint, add};
+use super::{
+    BigIntWires, BigUint, add,
+    bitheap::{
+        BitHeap, HeapBit, add_full_bits, add_mod2n_bits, cond_neg_mod2n, div_2k_plus_1_exact,
+        hb_not, heap_add_sub_mod2n, sub_with_borrow_bits,
+    },
+};
 use crate::{CircuitContext, Gate, GateType, WireId, circuit::FALSE_WIRE, gadgets::basic};
 
-/// Pre-computed Karatsuba vs Naive algorithm decisions
+/// Optimal Karatsuba vs Naive cutoff for `mul` (minimizing AND gates).
 const fn is_use_karatsuba(len: usize) -> bool {
-    len == 16 || len >= 18
+    len == 14 || len >= 16
 }
 
-/// Optimal Karatsuba vs Naive cutoff for `square` (minimizing AND gates).
+/// Pre-computed Karatsuba vs Naive algorithm decisions for legacy `square_karatsuba`.
 const fn is_use_karatsuba_sq(len: usize) -> bool {
     len >= 22
 }
 
-/// Signed w-NAF window width for constant multiplication.
-const WNAF_WINDOW: usize = 5;
+/// Toom-Cook 4-way thresholds for `mul` and `square`.
+const TOOM4_MUL_THRESHOLD: usize = 160;
+const TOOM4_SQ_THRESHOLD: usize = 160;
 
 fn extend_with_zero<C: CircuitContext>(_circuit: &mut C, bits: &mut Vec<WireId>) {
     bits.push(FALSE_WIRE);
@@ -182,25 +191,257 @@ pub fn mul_karatsuba<C: CircuitContext>(
     BigIntWires { bits: result_bits }
 }
 
+struct Toom4Eval {
+    p0: Vec<WireId>,
+    p1: Vec<WireId>,
+    pm1_abs: Vec<WireId>,
+    neg_m1: WireId,
+    p2: Vec<WireId>,
+    pm2_abs: Vec<WireId>,
+    neg_m2: WireId,
+    ph: Vec<WireId>,
+    pinf: Vec<WireId>,
+}
+
+/// Evaluate 4-limb polynomial `(a0, a1, a2, a3)` at `{0, +1, -1, +2, -2, +1/2, inf}`.
+fn toom4_eval<C: CircuitContext>(ctx: &mut C, a: &[WireId], k: usize) -> Toom4Eval {
+    let mut limbs_hb = [
+        vec![HeapBit::Zero; k],
+        vec![HeapBit::Zero; k],
+        vec![HeapBit::Zero; k],
+        vec![HeapBit::Zero; k],
+    ];
+    for (li, limb) in limbs_hb.iter_mut().enumerate() {
+        for (i, slot) in limb.iter_mut().enumerate() {
+            let idx = li * k + i;
+            if idx < a.len() {
+                *slot = HeapBit::Wire(a[idx]);
+            }
+        }
+    }
+    let [a0_hb, a1_hb, a2_hb, a3_hb] = limbs_hb;
+    let a0: Vec<WireId> = a0_hb.iter().map(|b| b.to_wire()).collect();
+    let w_inf = a.len() - 3 * k;
+    let a3: Vec<WireId> = a3_hb[..w_inf].iter().map(|b| b.to_wire()).collect();
+
+    let mut p_even = add_full_bits(ctx, &a0_hb, &a2_hb);
+    p_even.resize(k + 1, HeapBit::Zero);
+    let mut p_odd = add_full_bits(ctx, &a1_hb, &a3_hb);
+    p_odd.resize(k + 1, HeapBit::Zero);
+
+    let mut p1: Vec<WireId> = add_full_bits(ctx, &p_even, &p_odd)
+        .into_iter()
+        .map(HeapBit::to_wire)
+        .collect();
+    p1.resize(k + 2, FALSE_WIRE);
+
+    let (d1, neg_m1_hb) = sub_with_borrow_bits(ctx, &p_even, &p_odd);
+    let d1_w: Vec<WireId> = d1.into_iter().map(HeapBit::to_wire).collect();
+    let neg_m1 = neg_m1_hb.to_wire();
+    let pm1_abs = cond_neg_mod2n(ctx, neg_m1, &d1_w, k + 1);
+
+    let mut h2e = BitHeap::unbounded();
+    h2e.push_heap_bits(&a0_hb, 0);
+    h2e.push_heap_bits(&a2_hb, 2);
+    let mut p2_even: Vec<HeapBit> = h2e.compress(ctx).into_iter().map(HeapBit::Wire).collect();
+    p2_even.resize(k + 4, HeapBit::Zero);
+
+    let mut h2o = BitHeap::unbounded();
+    h2o.push_heap_bits(&a1_hb, 1);
+    h2o.push_heap_bits(&a3_hb, 3);
+    let mut p2_odd: Vec<HeapBit> = h2o.compress(ctx).into_iter().map(HeapBit::Wire).collect();
+    p2_odd.resize(k + 4, HeapBit::Zero);
+
+    let mut p2: Vec<WireId> = add_full_bits(ctx, &p2_even, &p2_odd)
+        .into_iter()
+        .map(HeapBit::to_wire)
+        .collect();
+    p2.resize(k + 4, FALSE_WIRE);
+
+    let (d2, neg_m2_hb) = sub_with_borrow_bits(ctx, &p2_even, &p2_odd);
+    let d2_w: Vec<WireId> = d2.into_iter().map(HeapBit::to_wire).collect();
+    let neg_m2 = neg_m2_hb.to_wire();
+    let pm2_abs = cond_neg_mod2n(ctx, neg_m2, &d2_w, k + 4);
+
+    let mut hh = BitHeap::unbounded();
+    hh.push_heap_bits(&a0_hb, 3);
+    hh.push_heap_bits(&a1_hb, 2);
+    hh.push_heap_bits(&a2_hb, 1);
+    hh.push_heap_bits(&a3_hb, 0);
+    let mut ph = hh.compress(ctx);
+    ph.resize(k + 4, FALSE_WIRE);
+
+    Toom4Eval {
+        p0: a0,
+        p1,
+        pm1_abs,
+        neg_m1,
+        p2,
+        pm2_abs,
+        neg_m2,
+        ph,
+        pinf: a3,
+    }
+}
+
+/// Bodrato exact non-negative interpolation for Toom-Cook 4-way (only div3, div5, shifts).
+fn toom4_interp<C: CircuitContext>(
+    ctx: &mut C,
+    k: usize,
+    n: usize,
+    vals: [&[WireId]; 7],
+) -> Vec<WireId> {
+    let [v0, v1, vm1_tc, v2, vm2_tc, vh, vinf] = vals;
+    let e1_2 = heap_add_sub_mod2n(ctx, 2 * k + 6, &[(v1, 0), (vm1_tc, 0)], &[]);
+    let e1 = &e1_2[1..];
+    let e2_2 = heap_add_sub_mod2n(ctx, 2 * k + 10, &[(v2, 0), (vm2_tc, 0)], &[]);
+    let e2 = &e2_2[1..];
+
+    let a_even = heap_add_sub_mod2n(ctx, 2 * k + 3, &[(e1, 0)], &[(v0, 0), (vinf, 0)]);
+    let b_even_4 = heap_add_sub_mod2n(ctx, 2 * k + 8, &[(e2, 0)], &[(v0, 0), (vinf, 6)]);
+    let b_even = &b_even_4[2..];
+
+    let three_c4 = heap_add_sub_mod2n(ctx, 2 * k + 4, &[(b_even, 0)], &[(&a_even, 0)]);
+    let c4 = div_2k_plus_1_exact(ctx, &three_c4, 2 * k + 2, 1);
+    let c2 = heap_add_sub_mod2n(ctx, 2 * k + 2, &[(&a_even, 0)], &[(&c4, 0)]);
+
+    let o1_2 = heap_add_sub_mod2n(ctx, 2 * k + 6, &[(v1, 0)], &[(vm1_tc, 0)]);
+    let o1 = &o1_2[1..];
+    let o2_4 = heap_add_sub_mod2n(ctx, 2 * k + 10, &[(v2, 0)], &[(vm2_tc, 0)]);
+    let o2 = &o2_4[2..];
+
+    let oh_2 = heap_add_sub_mod2n(
+        ctx,
+        2 * k + 8,
+        &[(vh, 0)],
+        &[(v0, 6), (&c2, 4), (&c4, 2), (vinf, 0)],
+    );
+    let oh = &oh_2[1..];
+
+    let three_d1 = heap_add_sub_mod2n(ctx, 2 * k + 6, &[(o2, 0)], &[(o1, 0)]);
+    let d1 = div_2k_plus_1_exact(ctx, &three_d1, 2 * k + 4, 1);
+
+    let three_d2 = heap_add_sub_mod2n(ctx, 2 * k + 8, &[(o1, 4)], &[(oh, 0)]);
+    let d2 = div_2k_plus_1_exact(ctx, &three_d2, 2 * k + 5, 1);
+
+    let three_c3 = heap_add_sub_mod2n(ctx, 2 * k + 4, &[(&d2, 0)], &[(&d1, 0)]);
+    let c3 = div_2k_plus_1_exact(ctx, &three_c3, 2 * k + 2, 1);
+
+    let five_c5 = heap_add_sub_mod2n(ctx, 2 * k + 4, &[(&d1, 0)], &[(&c3, 0)]);
+    let c5 = div_2k_plus_1_exact(ctx, &five_c5, 2 * k + 1, 2);
+
+    let c1 = heap_add_sub_mod2n(ctx, 2 * k + 1, &[(o1, 0)], &[(&c3, 0), (&c5, 0)]);
+
+    let mut out_heap = BitHeap::unbounded();
+    out_heap.push_wires(v0, 0);
+    out_heap.push_wires(&c1, k);
+    out_heap.push_wires(&c2, 2 * k);
+    out_heap.push_wires(&c3, 3 * k);
+    out_heap.push_wires(&c4, 4 * k);
+    out_heap.push_wires(&c5, 5 * k);
+    out_heap.push_wires(vinf, 6 * k);
+    let mut res = out_heap.compress(ctx);
+    res.resize(2 * n, FALSE_WIRE);
+    res
+}
+
+#[bn_component(arity = "a.len() * 2")]
+pub fn mul_toom4<C: CircuitContext>(
+    circuit: &mut C,
+    a: &BigIntWires,
+    b: &BigIntWires,
+) -> BigIntWires {
+    let n = a.len();
+    assert_eq!(n, b.len());
+    let k = n.div_ceil(4);
+    let ea = toom4_eval(circuit, &a.bits, k);
+    let eb = toom4_eval(circuit, &b.bits, k);
+
+    let v0 = mul(
+        circuit,
+        &BigIntWires { bits: ea.p0 },
+        &BigIntWires { bits: eb.p0 },
+    )
+    .bits;
+    let v1 = mul(
+        circuit,
+        &BigIntWires { bits: ea.p1 },
+        &BigIntWires { bits: eb.p1 },
+    )
+    .bits;
+    let vm1_abs = mul(
+        circuit,
+        &BigIntWires { bits: ea.pm1_abs },
+        &BigIntWires { bits: eb.pm1_abs },
+    )
+    .bits;
+    let v2 = mul(
+        circuit,
+        &BigIntWires { bits: ea.p2 },
+        &BigIntWires { bits: eb.p2 },
+    )
+    .bits;
+    let vm2_abs = mul(
+        circuit,
+        &BigIntWires { bits: ea.pm2_abs },
+        &BigIntWires { bits: eb.pm2_abs },
+    )
+    .bits;
+    let vh = mul(
+        circuit,
+        &BigIntWires { bits: ea.ph },
+        &BigIntWires { bits: eb.ph },
+    )
+    .bits;
+    let vinf = mul(
+        circuit,
+        &BigIntWires { bits: ea.pinf },
+        &BigIntWires { bits: eb.pinf },
+    )
+    .bits;
+
+    let neg_m1 = circuit.issue_wire();
+    circuit.add_gate(Gate::xor(ea.neg_m1, eb.neg_m1, neg_m1));
+    let vm1_tc = cond_neg_mod2n(circuit, neg_m1, &vm1_abs, 2 * k + 6);
+    let neg_m2 = circuit.issue_wire();
+    circuit.add_gate(Gate::xor(ea.neg_m2, eb.neg_m2, neg_m2));
+    let vm2_tc = cond_neg_mod2n(circuit, neg_m2, &vm2_abs, 2 * k + 10);
+    BigIntWires {
+        bits: toom4_interp(circuit, k, n, [&v0, &v1, &vm1_tc, &v2, &vm2_tc, &vh, &vinf]),
+    }
+}
+
+#[bn_component(arity = "a.len() * 2")]
+pub fn square_toom4<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
+    let n = a.len();
+    let k = n.div_ceil(4);
+    let ea = toom4_eval(circuit, &a.bits, k);
+
+    let v0 = square(circuit, &BigIntWires { bits: ea.p0 }).bits;
+    let v1 = square(circuit, &BigIntWires { bits: ea.p1 }).bits;
+    let vm1 = square(circuit, &BigIntWires { bits: ea.pm1_abs }).bits;
+    let v2 = square(circuit, &BigIntWires { bits: ea.p2 }).bits;
+    let vm2 = square(circuit, &BigIntWires { bits: ea.pm2_abs }).bits;
+    let vh = square(circuit, &BigIntWires { bits: ea.ph }).bits;
+    let vinf = square(circuit, &BigIntWires { bits: ea.pinf }).bits;
+
+    BigIntWires {
+        bits: toom4_interp(circuit, k, n, [&v0, &v1, &vm1, &v2, &vm2, &vh, &vinf]),
+    }
+}
+
 pub fn mul<C: CircuitContext>(circuit: &mut C, a: &BigIntWires, b: &BigIntWires) -> BigIntWires {
     assert_eq!(a.len(), b.len());
     let len = a.len();
-
-    if len < 5 {
-        debug!("mul: <5 case");
-        return mul_naive(circuit, a, b);
-    }
-
     assert!(
         len <= 4000,
         "Bit length {len} exceeds maximum supported 4000",
     );
-
-    if is_use_karatsuba(len) {
-        debug!("use karatsuba (pre-computed)");
+    if len >= TOOM4_MUL_THRESHOLD {
+        mul_toom4(circuit, a, b)
+    } else if is_use_karatsuba(len) {
         mul_karatsuba(circuit, a, b)
     } else {
-        debug!("use naive (pre-computed)");
         mul_naive(circuit, a, b)
     }
 }
@@ -311,197 +552,223 @@ pub fn square<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWire
         len <= 4000,
         "Bit length {len} exceeds maximum supported 4000",
     );
-    if is_use_karatsuba_sq(len) {
+    if len >= TOOM4_SQ_THRESHOLD {
+        square_toom4(circuit, a)
+    } else if is_use_karatsuba_sq(len) {
         square_karatsuba(circuit, a)
     } else {
         square_naive(circuit, a)
     }
 }
 
-/// Decompose `c` into signed w-NAF terms `(shift, is_neg, odd_mag)` sorted by ascending `shift`.
-fn compute_wnaf(c: &BigUint, w: usize) -> Vec<(usize, bool, usize)> {
-    assert!((2..=8).contains(&w));
-    let modulus = 1u64 << w;
-    let half = 1u64 << (w - 1);
-    let mask = modulus - 1;
+/// Decompose `c` into signed 2-NAF terms `(shift, sign)` sorted by ascending `shift`.
+pub(crate) fn compute_naf(c: &BigUint) -> Vec<(usize, i8)> {
     let mut u = c.clone();
     let mut terms = Vec::new();
     let mut shift = 0usize;
-
     while u != BigUint::ZERO {
         if u.bit(0) {
-            let low = u.iter_u64_digits().next().unwrap_or(0) & mask;
-            if low >= half {
-                let mag = modulus - low;
-                terms.push((shift, true, mag as usize));
-                u += BigUint::from(mag);
+            let low2 = u.iter_u64_digits().next().unwrap_or(0) & 3;
+            if low2 == 1 {
+                terms.push((shift, 1i8));
+                u -= BigUint::from(1u8);
             } else {
-                terms.push((shift, false, low as usize));
-                u -= BigUint::from(low);
+                terms.push((shift, -1i8));
+                u += BigUint::from(1u8);
             }
         }
         u >>= 1;
         shift += 1;
     }
-
     terms
 }
 
-/// Build odd multiples `1*a, 3*a, ..., max_odd*a`, truncated to `max_width` bits.
-fn build_odd_multiples<C: CircuitContext>(
-    circuit: &mut C,
-    a: &BigIntWires,
-    max_odd: usize,
-    max_width: usize,
-) -> Vec<BigIntWires> {
-    let a_trunc = if a.len() > max_width {
-        BigIntWires {
-            bits: a.bits[..max_width].to_vec(),
-        }
-    } else {
-        a.clone()
-    };
-    let mut multiples = vec![a_trunc.clone()];
-    if max_odd <= 1 {
-        return multiples;
-    }
-
-    // 2*a, keeping at most max_width bits.
-    let mut two_a_bits = Vec::with_capacity((a_trunc.len() + 1).min(max_width));
-    two_a_bits.push(FALSE_WIRE);
-    let copy_len = a_trunc.len().min(max_width.saturating_sub(1));
-    two_a_bits.extend_from_slice(&a_trunc.bits[..copy_len]);
-    let two_a = BigIntWires { bits: two_a_bits };
-
-    let mut cur = a_trunc;
-    for _ in (3..=max_odd).step_by(2) {
-        let target_len = cur.len().max(two_a.len());
-        let mut lhs = cur.bits.clone();
-        lhs.resize(target_len, FALSE_WIRE);
-        let mut rhs = two_a.bits.clone();
-        rhs.resize(target_len, FALSE_WIRE);
-        let mut next = add::add(
-            circuit,
-            &BigIntWires { bits: lhs },
-            &BigIntWires { bits: rhs },
-        );
-        if next.len() > max_width {
-            next.bits.truncate(max_width);
-        }
-        cur = next.clone();
-        multiples.push(next);
-    }
-
-    multiples
-}
-
-/// Accumulate `sum_{(shift, mag)} (multiples[(mag-1)/2] << shift)` modulo `2^width`.
-fn accumulate_shifted_terms<C: CircuitContext>(
-    circuit: &mut C,
-    terms: &[(usize, usize)],
-    multiples: &[BigIntWires],
-    width: usize,
-) -> BigIntWires {
-    let mut acc = vec![FALSE_WIRE; width];
-    let mut acc_len = 0usize;
-
-    for &(shift, mag) in terms {
-        if shift >= width {
-            continue;
-        }
-        let m = &multiples[(mag - 1) / 2];
-        let term_len = m.len().min(width - shift);
-        if term_len == 0 {
-            continue;
-        }
-        if shift >= acc_len {
-            acc[shift..shift + term_len].copy_from_slice(&m.bits[..term_len]);
-            acc_len = shift + term_len;
-        } else {
-            let overlap = (acc_len - shift).min(term_len);
-            let sum = add::add(
-                circuit,
-                &BigIntWires {
-                    bits: acc[shift..shift + overlap].to_vec(),
-                },
-                &BigIntWires {
-                    bits: m.bits[..overlap].to_vec(),
-                },
-            );
-            acc[shift..shift + overlap].copy_from_slice(&sum.bits[..overlap]);
-            let mut carry = sum.bits[overlap];
-            if term_len > overlap {
-                let mut tail = m.bits[overlap..term_len].to_vec();
-                carry = ripple_carry(circuit, &mut tail, carry);
-                acc[shift + overlap..shift + term_len].copy_from_slice(&tail);
-                if shift + term_len < width {
-                    acc[shift + term_len] = carry;
-                    acc_len = shift + term_len + 1;
-                } else {
-                    acc_len = width;
-                }
-            } else {
-                let end = acc_len;
-                let final_carry = ripple_carry(circuit, &mut acc[shift + overlap..end], carry);
-                if end < width {
-                    acc[end] = final_carry;
-                    acc_len = end + 1;
-                }
-            }
-        }
-    }
-
-    BigIntWires { bits: acc }
-}
-
-/// Compute `(a * c) mod 2^width` using signed w-NAF.
+/// Compute `(a * c) mod 2^width` via deterministic Lefèvre greedy signed-pair CSE
+/// over 2-NAF, accumulating all remaining signed terms into a single `BitHeap::mod2n`.
 ///
-/// `pos` and `neg` are accumulated modulo `2^width`. Because
-/// `c = sum(pos_terms) - sum(neg_terms)` holds exactly in `Z`,
-/// `(pos - neg) mod 2^width == (a * c) mod 2^width`. For `mul_by_constant`
-/// (`width = 2 * len`), `a * c < 2^(2 * len)`, so `sub_without_borrow`
-/// yields the exact `2 * len`-bit product even when `pos` wraps past
-/// `2^(2 * len)` on overhang constants.
-fn mul_by_constant_wnaf<C: CircuitContext>(
+/// Every extracted CSE sub-expression is strictly non-negative, and negative terms
+/// enter the heap in two's complement with a single precomputed `corr mod 2^width`.
+/// For `mul_by_constant` (`width = 2 * len`), `a * c < 2^(2 * len)`, so the modular
+/// result equals the exact `2 * len`-bit product even when intermediate terms wrap.
+fn mul_by_constant_cse<C: CircuitContext>(
     circuit: &mut C,
     a: &BigIntWires,
     c: &BigUint,
     width: usize,
 ) -> BigIntWires {
-    let wnaf = compute_wnaf(c, WNAF_WINDOW);
-    if wnaf.is_empty() {
+    let mut terms: Vec<(usize, i8, usize)> = compute_naf(c)
+        .into_iter()
+        .filter(|&(shift, _)| shift < width)
+        .map(|(shift, sign)| (shift, sign, 0usize))
+        .collect();
+    if terms.is_empty() {
         return BigIntWires {
             bits: vec![FALSE_WIRE; width],
         };
     }
 
-    let mut pos_terms = Vec::new();
-    let mut neg_terms = Vec::new();
-    let mut max_odd = 1usize;
-    for (shift, is_neg, mag) in wnaf {
+    let term_w = |pos: usize| -> f64 { (width.saturating_sub(pos) as f64) / (width as f64) };
+
+    // Each created var: (v1, v2, delta, mode)
+    // mode 0: (v2 << delta) + v1
+    // mode 1: (v2 << delta) - v1   (guaranteed >= 0)
+    // mode 2: v1 - (v2 << delta)   (guaranteed >= 0)
+    let mut mults: Vec<BigUint> = vec![BigUint::from(1u8)];
+    let mut defs: Vec<(usize, usize, usize, u8)> = Vec::new();
+    let mut min_pos_used: Vec<usize> = vec![0];
+
+    loop {
+        type PairKey = (usize, usize, usize, i8);
+        type PairList = Vec<(usize, usize)>;
+        let mut cands: BTreeMap<PairKey, PairList> = BTreeMap::new();
+        let n = terms.len();
+        for i in 0..n {
+            let (p1, s1, v1) = terms[i];
+            for (j, &(p2, s2, v2)) in terms.iter().enumerate().skip(i + 1) {
+                let delta = p2 - p1;
+                if delta > 32 {
+                    break;
+                }
+                if delta == 0 {
+                    continue;
+                }
+                cands
+                    .entry((v1, v2, delta, s1 * s2))
+                    .or_default()
+                    .push((i, j));
+            }
+        }
+        let mut best_gain = 0.05f64;
+        let mut best_key = (0, 0, 0, 0i8);
+        let mut best_chosen: Vec<(usize, usize)> = Vec::new();
+        for (key, pairs) in cands {
+            let mut used = vec![false; n];
+            let mut chosen = Vec::new();
+            for (i, j) in pairs {
+                if !used[i] && !used[j] {
+                    used[i] = true;
+                    used[j] = true;
+                    chosen.push((i, j));
+                }
+            }
+            if chosen.len() < 2 {
+                continue;
+            }
+            let saved: f64 = chosen.iter().map(|&(_, j)| term_w(terms[j].0)).sum();
+            let create_cost: f64 = chosen
+                .iter()
+                .map(|&(i, _)| term_w(terms[i].0))
+                .fold(0.0f64, f64::max);
+            let gain = saved - create_cost;
+            if gain > best_gain {
+                best_gain = gain;
+                best_key = key;
+                best_chosen = chosen;
+            }
+        }
+        if best_chosen.is_empty() {
+            break;
+        }
+        let (v1, v2, delta, rsign) = best_key;
+        let m1 = &mults[v1];
+        let m2s = &mults[v2] << delta;
+        let (new_mult, mode, flip_sign) = if rsign > 0 {
+            (&m2s + m1, 0u8, false)
+        } else if m2s >= *m1 {
+            (&m2s - m1, 1u8, false)
+        } else {
+            (m1 - &m2s, 2u8, true)
+        };
+        let new_vid = mults.len();
+        mults.push(new_mult);
+        defs.push((v1, v2, delta, mode));
+        let mp = best_chosen
+            .iter()
+            .map(|&(i, _)| terms[i].0)
+            .min()
+            .unwrap_or(0);
+        min_pos_used.push(mp);
+
+        let mut used = vec![false; n];
+        let mut next_terms = Vec::with_capacity(n - best_chosen.len());
+        for (i, j) in best_chosen {
+            used[i] = true;
+            used[j] = true;
+            let (p1, s1, _) = terms[i];
+            let s_new = if flip_sign { s1 } else { terms[j].1 };
+            next_terms.push((p1, s_new, new_vid));
+        }
+        for (idx, &t) in terms.iter().enumerate() {
+            if !used[idx] {
+                next_terms.push(t);
+            }
+        }
+        next_terms.sort_unstable_by_key(|t| t.0);
+        terms = next_terms;
+    }
+
+    let mut vars: Vec<Vec<HeapBit>> = Vec::with_capacity(mults.len());
+    let base_len = a.len().min(width);
+    vars.push(
+        a.bits[..base_len]
+            .iter()
+            .copied()
+            .map(HeapBit::Wire)
+            .collect(),
+    );
+    for (idx, &(v1, v2, delta, mode)) in defs.iter().enumerate() {
+        let vid = idx + 1;
+        let cap = width.saturating_sub(min_pos_used[vid]);
+        let a_w = &vars[v1];
+        let mut b_sh = vec![HeapBit::Zero; delta];
+        b_sh.extend_from_slice(&vars[v2]);
+        let w = (a_w.len().max(b_sh.len()) + usize::from(mode == 0)).min(cap);
+        let mut ae = a_w.clone();
+        ae.resize(w, HeapBit::Zero);
+        b_sh.resize(w, HeapBit::Zero);
+        let res = match mode {
+            0 => {
+                if w == cap {
+                    add_mod2n_bits(circuit, &ae, &b_sh)
+                } else {
+                    let mut s = add_full_bits(circuit, &ae, &b_sh);
+                    s.truncate(cap);
+                    s
+                }
+            }
+            1 => sub_with_borrow_bits(circuit, &b_sh, &ae).0,
+            2 => sub_with_borrow_bits(circuit, &ae, &b_sh).0,
+            _ => unreachable!(),
+        };
+        vars.push(res);
+    }
+
+    let mut heap = BitHeap::mod2n(width);
+    let modulus = BigUint::from(1u8) << width;
+    let mut corr = BigUint::ZERO;
+    for (shift, s, vid) in terms {
+        let m = &vars[vid];
         if shift >= width {
             continue;
         }
-        max_odd = max_odd.max(mag);
-        if is_neg {
-            neg_terms.push((shift, mag));
+        if s > 0 {
+            heap.push_heap_bits(m, shift);
         } else {
-            pos_terms.push((shift, mag));
+            let avail = m.len().min(width - shift);
+            for (i, &b) in m.iter().enumerate().take(avail) {
+                heap.push(shift + i, hb_not(circuit, b));
+            }
+            corr += BigUint::from(1u8) << shift;
+            if shift + avail < width {
+                corr += &modulus - (BigUint::from(1u8) << (shift + avail));
+            }
         }
     }
-    if pos_terms.is_empty() && neg_terms.is_empty() {
-        return BigIntWires {
-            bits: vec![FALSE_WIRE; width],
-        };
-    }
-
-    let multiples = build_odd_multiples(circuit, a, max_odd, width);
-    let pos = accumulate_shifted_terms(circuit, &pos_terms, &multiples, width);
-    if neg_terms.is_empty() {
-        return pos;
-    }
-    let neg = accumulate_shifted_terms(circuit, &neg_terms, &multiples, width);
-    add::sub_without_borrow(circuit, &pos, &neg)
+    corr %= &modulus;
+    heap.push_const_biguint(&corr, 0);
+    let mut bits = heap.compress(circuit);
+    bits.resize(width, FALSE_WIRE);
+    BigIntWires { bits }
 }
 
 #[bn_component(arity = "a.len() * 2", offcircuit_args = "c")]
@@ -515,7 +782,7 @@ pub fn mul_by_constant<C: CircuitContext>(
         c.bits() as usize <= len,
         "constant must fit into `len` bits"
     );
-    mul_by_constant_wnaf(circuit, a, c, len * 2)
+    mul_by_constant_cse(circuit, a, c, len * 2)
 }
 
 #[bn_component(arity = "power", offcircuit_args = "c,power")]
@@ -533,7 +800,7 @@ pub fn mul_by_constant_modulo_power_two<C: CircuitContext>(
     );
     let mask = (BigUint::from(1u8) << power) - 1u8;
     let c_mod = c & mask;
-    mul_by_constant_wnaf(circuit, a, &c_mod, power)
+    mul_by_constant_cse(circuit, a, &c_mod, power)
 }
 
 #[cfg(test)]
@@ -1138,19 +1405,16 @@ mod tests {
         }
     }
 
-    /// Verify that the policy in `mul` selects the minimal total gate count
-    /// compared to pure naive vs pure karatsuba implementations for lengths
-    /// 1..=300. Length 0 is intentionally skipped because adders require at
-    /// least 1 bit and would panic.
+    /// Verify that `mul` matches or beats legacy `mul_naive` and
+    /// `mul_karatsuba` on non-free (AND) gates across widths `1..=300` and `381`.
     #[test]
     fn karatsuba_policy_chooses_min_gate_count_up_to_300() {
         use crate::circuit::StreamingResult;
 
-        fn gate_count_for<F>(n_bits: usize, op: F) -> u64
+        fn and_count_for<F>(n_bits: usize, op: F) -> u64
         where
             F: Fn(&mut Execute, &BigIntWires, &BigIntWires) -> BigIntWires,
         {
-            // Input values don't affect gate count; fixed small numbers are fine.
             let input = Input::<2>::new(n_bits, [1, 1]);
 
             let result: StreamingResult<ExecuteMode, _, Vec<bool>> =
@@ -1160,29 +1424,34 @@ mod tests {
                     out.to_wires_vec()
                 });
 
-            result.gate_count.total_gate_count()
+            result.gate_count.nonfree_gate_count()
         }
 
-        for len in 1..=300 {
-            let naive_gc = gate_count_for(len, super::mul_naive);
-            let karatsuba_gc = gate_count_for(len, super::mul_karatsuba);
-            let selected_gc = gate_count_for(len, super::mul);
+        for len in (1..=300).chain(std::iter::once(381)) {
+            let naive_and = and_count_for(len, super::mul_naive);
+            let karatsuba_and = and_count_for(len, super::mul_karatsuba);
+            let selected_and = and_count_for(len, super::mul);
 
-            let best = naive_gc.min(karatsuba_gc);
+            let best_legacy = naive_and.min(karatsuba_and);
             assert!(
-                selected_gc == best,
+                selected_and <= best_legacy,
                 "len={}: selected={} naive={} karatsuba={}",
                 len,
-                selected_gc,
-                naive_gc,
-                karatsuba_gc
+                selected_and,
+                naive_and,
+                karatsuba_and
             );
+            if len == 381 {
+                assert!(
+                    selected_and < best_legacy,
+                    "len=381: selected={selected_and} should strictly beat best_legacy={best_legacy}"
+                );
+            }
         }
     }
 
-    /// Verify that the policy in `square` selects the minimal non-free (AND)
-    /// gate count compared to pure naive vs pure karatsuba for lengths
-    /// 1..=300.
+    /// Verify that `square` matches or beats legacy `square_naive` and
+    /// `square_karatsuba` on non-free (AND) gates across widths `1..=300` and `381`.
     #[test]
     fn karatsuba_square_policy_chooses_min_and_gates_up_to_300() {
         use crate::circuit::StreamingResult;
@@ -1202,20 +1471,164 @@ mod tests {
             result.gate_count.nonfree_gate_count()
         }
 
-        for len in 1..=300 {
+        for len in (1..=300).chain(std::iter::once(381)) {
             let naive_and = and_count_for(len, super::square_naive);
             let karatsuba_and = and_count_for(len, super::square_karatsuba);
             let selected_and = and_count_for(len, super::square);
 
-            let best = naive_and.min(karatsuba_and);
+            let best_legacy = naive_and.min(karatsuba_and);
             assert!(
-                selected_and == best,
+                selected_and <= best_legacy,
                 "len={}: selected={} naive={} karatsuba={}",
                 len,
                 selected_and,
                 naive_and,
                 karatsuba_and
             );
+            if len == 381 {
+                assert!(
+                    selected_and < best_legacy,
+                    "len=381: selected={selected_and} should strictly beat best_legacy={best_legacy}"
+                );
+            }
+        }
+    }
+
+    fn decode_le(bits: &[bool]) -> BigUint {
+        BigUint::from_bytes_le(
+            &bits
+                .chunks(8)
+                .map(|c| {
+                    c.iter()
+                        .enumerate()
+                        .fold(0u8, |acc, (i, &b)| acc | ((b as u8) << i))
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn test_mul_and_square_bitheap_toom4_across_widths() {
+        use crate::circuit::StreamingResult;
+
+        for n_bits in [
+            1usize, 2, 3, 11, 12, 13, 19, 20, 21, 64, 96, 159, 160, 161, 255, 381,
+        ] {
+            let max = (BigUint::from(1u8) << n_bits) - 1u8;
+            let alt = (BigUint::from(1u8) << (n_bits - 1)) | BigUint::from(1u8);
+            for (a_val, b_val) in [
+                (BigUint::ZERO, max.clone()),
+                (BigUint::from(1u8), max.clone()),
+                (max.clone(), max.clone()),
+                (alt.clone(), max.clone() - BigUint::from(1u8)),
+            ] {
+                let expected_mul = &a_val * &b_val;
+                let res_m: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                    CircuitBuilder::streaming_execute(
+                        Input {
+                            len: n_bits,
+                            bns: [a_val.clone(), b_val.clone()],
+                        },
+                        200_000,
+                        |root, input| {
+                            let [a, b] = input;
+                            super::mul(root, a, b).to_wires_vec()
+                        },
+                    );
+                assert_eq!(
+                    decode_le(&res_m.output_value),
+                    expected_mul,
+                    "mul n={n_bits}"
+                );
+
+                let expected_sq = &a_val * &a_val;
+                let res_s: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                    CircuitBuilder::streaming_execute(
+                        Input {
+                            len: n_bits,
+                            bns: [a_val.clone()],
+                        },
+                        200_000,
+                        |root, input| {
+                            let [a] = input;
+                            super::square(root, a).to_wires_vec()
+                        },
+                    );
+                assert_eq!(decode_le(&res_s.output_value), expected_sq, "sq n={n_bits}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_div3_and_div5_exact() {
+        use crate::circuit::{StreamingResult, TRUE_WIRE};
+
+        let n = 64usize;
+        for q_val in [
+            0u64,
+            1,
+            2,
+            3,
+            5,
+            17,
+            (1u64 << 60) - 1,
+            0x0555_5555_5555_5555,
+        ] {
+            let x3 = BigUint::from(q_val * 3);
+            let res3: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                CircuitBuilder::streaming_execute(
+                    Input { len: n, bns: [x3] },
+                    65536,
+                    |root, input| {
+                        let [x] = input;
+                        super::div_2k_plus_1_exact(root, &x.bits, n, 1)
+                    },
+                );
+            assert_eq!(decode_le(&res3.output_value), BigUint::from(q_val));
+
+            let x5 = BigUint::from(q_val * 5);
+            let res5: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                CircuitBuilder::streaming_execute(
+                    Input { len: n, bns: [x5] },
+                    65536,
+                    |root, input| {
+                        let [x] = input;
+                        super::div_2k_plus_1_exact(root, &x.bits, n, 2)
+                    },
+                );
+            assert_eq!(decode_le(&res5.output_value), BigUint::from(q_val));
+        }
+
+        for width in [1usize, 8, 64] {
+            let modulus = BigUint::from(1u8) << width;
+            let max = &modulus - 1u8;
+            for x_val in [BigUint::ZERO, BigUint::from(1u8), max] {
+                for neg in [false, true] {
+                    let neg_wire = if neg { TRUE_WIRE } else { FALSE_WIRE };
+                    let expected = if neg && x_val != BigUint::ZERO {
+                        &modulus - &x_val
+                    } else {
+                        x_val.clone()
+                    };
+                    let res: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                        CircuitBuilder::streaming_execute(
+                            Input {
+                                len: width,
+                                bns: [x_val.clone()],
+                            },
+                            65536,
+                            |root, input| {
+                                let [x] = input;
+                                super::cond_neg_mod2n(root, neg_wire, &x.bits, width)
+                            },
+                        );
+                    assert_eq!(
+                        decode_le(&res.output_value),
+                        expected,
+                        "cond_neg width={width} neg={neg} x={x_val}"
+                    );
+                }
+            }
         }
     }
 
@@ -1237,16 +1650,7 @@ mod tests {
                         let [a] = input;
                         super::square(root, a).to_wires_vec()
                     });
-                let got = BigUint::from_bytes_le(
-                    &res.output_value
-                        .chunks(8)
-                        .map(|c| {
-                            c.iter()
-                                .enumerate()
-                                .fold(0u8, |acc, (i, &b)| acc | ((b as u8) << i))
-                        })
-                        .collect::<Vec<_>>(),
-                );
+                let got = decode_le(&res.output_value);
                 assert_eq!(got, expected, "square mismatch for n={n_bits}, a={a_val}");
             }
         }
@@ -1258,19 +1662,6 @@ mod tests {
         use ark_ff::PrimeField;
 
         use crate::circuit::StreamingResult;
-
-        fn decode_le_bits(bits: &[bool]) -> BigUint {
-            BigUint::from_bytes_le(
-                &bits
-                    .chunks(8)
-                    .map(|c| {
-                        c.iter()
-                            .enumerate()
-                            .fold(0u8, |acc, (i, &b)| acc | ((b as u8) << i))
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }
 
         let n_bits = 381usize;
         let max_a = (BigUint::from(1u8) << n_bits) - 1u8;
@@ -1293,7 +1684,7 @@ mod tests {
                     let [a] = input;
                     super::mul_by_constant(root, a, &c_val).to_wires_vec()
                 });
-            assert_eq!(decode_le_bits(&res.output_value), expected);
+            assert_eq!(decode_le(&res.output_value), expected);
         }
 
         for (a_val, c_val) in [
@@ -1312,7 +1703,7 @@ mod tests {
                     let [a] = input;
                     super::mul_by_constant_modulo_power_two(root, a, &c_val, n_bits).to_wires_vec()
                 });
-            assert_eq!(decode_le_bits(&res.output_value), expected);
+            assert_eq!(decode_le(&res.output_value), expected);
         }
     }
 }

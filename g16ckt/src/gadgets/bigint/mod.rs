@@ -9,6 +9,7 @@ use crate::{
 };
 
 mod add;
+pub(crate) mod bitheap;
 mod cmp;
 mod mul;
 pub use add::*;
