@@ -2,18 +2,54 @@ use circuit_component_macro::bn_component;
 use tracing::{debug, trace};
 
 use super::{BigIntWires, BigUint, add};
-use crate::{CircuitContext, Gate, GateType, WireId, circuit::FALSE_WIRE};
+use crate::{CircuitContext, Gate, GateType, WireId, circuit::FALSE_WIRE, gadgets::basic};
 
 /// Pre-computed Karatsuba vs Naive algorithm decisions
 const fn is_use_karatsuba(len: usize) -> bool {
-    match len {
-        21 => false,
-        other => other > 19,
-    }
+    len == 16 || len >= 18
 }
+
+/// Optimal Karatsuba vs Naive cutoff for `square` (minimizing AND gates).
+const fn is_use_karatsuba_sq(len: usize) -> bool {
+    len >= 22
+}
+
+/// Signed w-NAF window width for constant multiplication.
+const WNAF_WINDOW: usize = 5;
 
 fn extend_with_zero<C: CircuitContext>(_circuit: &mut C, bits: &mut Vec<WireId>) {
     bits.push(FALSE_WIRE);
+}
+
+fn ripple_carry<C: CircuitContext>(
+    circuit: &mut C,
+    bits: &mut [WireId],
+    mut carry: WireId,
+) -> WireId {
+    for bit in bits.iter_mut() {
+        let (sum, next_carry) = basic::half_adder(circuit, *bit, carry);
+        *bit = sum;
+        carry = next_carry;
+    }
+    carry
+}
+
+fn add_into<C: CircuitContext>(circuit: &mut C, acc: &mut [WireId], term: &[WireId]) {
+    let n = term.len();
+    let sum = add::add(
+        circuit,
+        &BigIntWires {
+            bits: acc[..n].to_vec(),
+        },
+        &BigIntWires {
+            bits: term.to_vec(),
+        },
+    );
+    acc[..n].copy_from_slice(&sum.bits[..n]);
+    let carry = sum.bits[n];
+    if n < acc.len() {
+        let _ = ripple_carry(circuit, &mut acc[n..], carry);
+    }
 }
 
 #[bn_component(arity = "a.len() * 2")]
@@ -28,27 +64,25 @@ pub fn mul_naive<C: CircuitContext>(
     let mut result_bits = vec![FALSE_WIRE; len * 2];
 
     for (i, &current_bit) in b.iter().enumerate() {
-        let addition_wires_0: Vec<WireId> = result_bits[i..i + len].to_vec();
-
-        let mut addition_wires_1 = Vec::with_capacity(len);
-
+        let mut partial = Vec::with_capacity(len);
         for &a_bit in a.iter() {
             let wire = circuit.issue_wire();
             circuit.add_gate(Gate::new(GateType::And, a_bit, current_bit, wire));
-            addition_wires_1.push(wire);
+            partial.push(wire);
         }
 
-        let addition_result = add::add(
-            circuit,
-            &BigIntWires {
-                bits: addition_wires_0,
-            },
-            &BigIntWires {
-                bits: addition_wires_1,
-            },
-        );
-
-        result_bits[i..i + len + 1].copy_from_slice(&addition_result.bits);
+        if i == 0 {
+            result_bits[..len].copy_from_slice(&partial);
+        } else {
+            let addition_result = add::add(
+                circuit,
+                &BigIntWires {
+                    bits: result_bits[i..i + len].to_vec(),
+                },
+                &BigIntWires { bits: partial },
+            );
+            result_bits[i..i + len + 1].copy_from_slice(&addition_result.bits);
+        }
     }
 
     BigIntWires { bits: result_bits }
@@ -66,8 +100,6 @@ pub fn mul_karatsuba<C: CircuitContext>(
     if len < 5 {
         return mul_naive(circuit, a, b);
     }
-
-    let mut result_bits = vec![FALSE_WIRE; len * 2];
 
     let len_0 = len / 2;
     let len_1 = len.div_ceil(2);
@@ -112,27 +144,13 @@ pub fn mul_karatsuba<C: CircuitContext>(
 
     let mut extended_a_0 = a_0.bits.clone();
     let mut extended_b_0 = b_0.bits.clone();
-    let mut extended_sq_0 = sq_0.bits.clone();
-
     if len_0 < len_1 {
         extend_with_zero(circuit, &mut extended_a_0);
         extend_with_zero(circuit, &mut extended_b_0);
-        extend_with_zero(circuit, &mut extended_sq_0);
-        extend_with_zero(circuit, &mut extended_sq_0);
     }
 
     let sum_a = add::add(circuit, &BigIntWires { bits: extended_a_0 }, &a_1);
     let sum_b = add::add(circuit, &BigIntWires { bits: extended_b_0 }, &b_1);
-
-    let mut sq_sum = add::add(
-        circuit,
-        &BigIntWires {
-            bits: extended_sq_0,
-        },
-        &sq_1,
-    );
-
-    extend_with_zero(circuit, &mut sq_sum.bits);
 
     // Use optimal algorithm choice for sum multiplication
     let sum_mul = if is_use_karatsuba(sum_a.len()) {
@@ -141,43 +159,25 @@ pub fn mul_karatsuba<C: CircuitContext>(
         mul_naive(circuit, &sum_a, &sum_b)
     };
 
-    let cross_term_full = add::sub_without_borrow(circuit, &sum_mul, &sq_sum);
-    let cross_term = BigIntWires {
-        bits: cross_term_full.bits[..(len + 1)].to_vec(),
-    };
+    // Only the low len + 1 bits of cross_term = sum_mul - (sq_0 + sq_1) are nonzero.
+    let cross_len = len + 1;
+    let mut sq_sum_bits = sq_1.bits[..cross_len.min(sq_1.len())].to_vec();
+    sq_sum_bits.resize(cross_len, FALSE_WIRE);
+    add_into(circuit, &mut sq_sum_bits, &sq_0.bits);
 
-    trace!(
-        "  cross_term (first 8): {:?}",
-        &cross_term.bits[0..cross_term.bits.len().min(8)]
+    let cross_term = add::sub_without_borrow(
+        circuit,
+        &BigIntWires {
+            bits: sum_mul.bits[..cross_len].to_vec(),
+        },
+        &BigIntWires { bits: sq_sum_bits },
     );
 
-    result_bits[..(len_0 * 2)].copy_from_slice(&sq_0.bits);
-    trace!(
-        "  After copying sq_0 to result[0..{}]: {:?}",
-        len_0 * 2,
-        &result_bits[0..16.min(result_bits.len())]
-    );
-
-    let segment = BigIntWires {
-        bits: result_bits[len_0..(len_0 + len + 1)].to_vec(),
-    };
-    trace!("  segment for cross_term addition: {:?}", &segment.bits);
-    let new_segment = add::add(circuit, &segment, &cross_term);
-    trace!("  new_segment after addition: {:?}", &new_segment.bits);
-    result_bits[len_0..(len_0 + len + 2)].copy_from_slice(&new_segment.bits);
-    trace!(
-        "  After adding cross_term: {:?}",
-        &result_bits[0..16.min(result_bits.len())]
-    );
-
-    let segment2 = BigIntWires {
-        bits: result_bits[(2 * len_0)..].to_vec(),
-    };
-    trace!("  segment2 for sq_1 addition: {:?}", &segment2.bits);
-    let new_segment2 = add::add(circuit, &segment2, &sq_1);
-    trace!("  new_segment2 after addition: {:?}", &new_segment2.bits);
-    result_bits[(2 * len_0)..].copy_from_slice(&new_segment2.bits[..(2 * len_1)]);
-    trace!("  Final result_bits: {:?}", &result_bits);
+    // Place sq_0 and sq_1 directly (disjoint ranges), then add cross_term once at len_0.
+    let mut result_bits = Vec::with_capacity(len * 2);
+    result_bits.extend_from_slice(&sq_0.bits);
+    result_bits.extend_from_slice(&sq_1.bits);
+    add_into(circuit, &mut result_bits[len_0..], &cross_term.bits);
 
     BigIntWires { bits: result_bits }
 }
@@ -205,6 +205,305 @@ pub fn mul<C: CircuitContext>(circuit: &mut C, a: &BigIntWires, b: &BigIntWires)
     }
 }
 
+#[bn_component(arity = "a.len() * 2")]
+pub fn square_naive<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
+    let len = a.len();
+    if len == 1 {
+        return BigIntWires {
+            bits: vec![a.bits[0], FALSE_WIRE],
+        };
+    }
+
+    // Accumulate cross = sum_{0 <= i < j < len} a_i * a_j * 2^(i+j).
+    // At step i, partial terms span [2*i + 1 .. len + i - 1], and bit len + i
+    // has never been written before step i, so the carry lands there directly.
+    let mut cross = vec![FALSE_WIRE; len * 2 - 1];
+    for i in 0..len - 1 {
+        let a_i = a.bits[i];
+        let m = len - 1 - i;
+        let mut row = Vec::with_capacity(m);
+        for &a_j in &a.bits[i + 1..len] {
+            let wire = circuit.issue_wire();
+            circuit.add_gate(Gate::new(GateType::And, a_i, a_j, wire));
+            row.push(wire);
+        }
+        let start = 2 * i + 1;
+        if i == 0 {
+            cross[start..start + m].copy_from_slice(&row);
+        } else {
+            let sum = add::add(
+                circuit,
+                &BigIntWires {
+                    bits: cross[start..start + m].to_vec(),
+                },
+                &BigIntWires { bits: row },
+            );
+            cross[start..start + m + 1].copy_from_slice(&sum.bits);
+        }
+    }
+
+    // Shift cross left by 1 (2 * cross sits at bits 2..2*len) and add diagonal a_i at bit 2*i.
+    let mut result_bits = Vec::with_capacity(len * 2);
+    result_bits.push(a.bits[0]);
+    result_bits.push(FALSE_WIRE);
+    let (sum0, mut carry) = basic::half_adder(circuit, cross[1], a.bits[1]);
+    result_bits.push(sum0);
+    for i in 2..len {
+        let (odd_sum, odd_carry) = basic::half_adder(circuit, cross[2 * i - 2], carry);
+        result_bits.push(odd_sum);
+        let (even_sum, even_carry) =
+            basic::full_adder(circuit, cross[2 * i - 1], a.bits[i], odd_carry);
+        result_bits.push(even_sum);
+        carry = even_carry;
+    }
+    let (last_sum, _) = basic::half_adder(circuit, cross[2 * len - 2], carry);
+    result_bits.push(last_sum);
+
+    BigIntWires { bits: result_bits }
+}
+
+#[bn_component(arity = "a.len() * 2")]
+pub fn square_karatsuba<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
+    let len = a.len();
+    if len < 5 {
+        return square_naive(circuit, a);
+    }
+
+    let len_0 = len / 2;
+    let len_1 = len.div_ceil(2);
+    let (a_0, a_1) = a.clone().split_at(len_0);
+
+    let sq_0 = square(circuit, &a_0);
+    let sq_1 = square(circuit, &a_1);
+
+    let mut extended_a_0 = a_0.bits.clone();
+    if len_0 < len_1 {
+        extend_with_zero(circuit, &mut extended_a_0);
+    }
+    let sum_a = add::add(circuit, &BigIntWires { bits: extended_a_0 }, &a_1);
+    let sum_sq = square(circuit, &sum_a);
+
+    // cross_term = (a_0 + a_1)^2 - (a_0^2 + a_1^2) fits strictly in len + 1 bits.
+    let cross_len = len + 1;
+    let mut sq_sum_bits = sq_1.bits[..cross_len.min(sq_1.len())].to_vec();
+    sq_sum_bits.resize(cross_len, FALSE_WIRE);
+    add_into(circuit, &mut sq_sum_bits, &sq_0.bits);
+
+    let cross_term = add::sub_without_borrow(
+        circuit,
+        &BigIntWires {
+            bits: sum_sq.bits[..cross_len].to_vec(),
+        },
+        &BigIntWires { bits: sq_sum_bits },
+    );
+
+    let mut result_bits = Vec::with_capacity(len * 2);
+    result_bits.extend_from_slice(&sq_0.bits);
+    result_bits.extend_from_slice(&sq_1.bits);
+    add_into(circuit, &mut result_bits[len_0..], &cross_term.bits);
+
+    BigIntWires { bits: result_bits }
+}
+
+pub fn square<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
+    let len = a.len();
+    assert!(
+        len <= 4000,
+        "Bit length {len} exceeds maximum supported 4000",
+    );
+    if is_use_karatsuba_sq(len) {
+        square_karatsuba(circuit, a)
+    } else {
+        square_naive(circuit, a)
+    }
+}
+
+/// Decompose `c` into signed w-NAF terms `(shift, is_neg, odd_mag)` sorted by ascending `shift`.
+fn compute_wnaf(c: &BigUint, w: usize) -> Vec<(usize, bool, usize)> {
+    assert!((2..=8).contains(&w));
+    let modulus = 1u64 << w;
+    let half = 1u64 << (w - 1);
+    let mask = modulus - 1;
+    let mut u = c.clone();
+    let mut terms = Vec::new();
+    let mut shift = 0usize;
+
+    while u != BigUint::ZERO {
+        if u.bit(0) {
+            let low = u.iter_u64_digits().next().unwrap_or(0) & mask;
+            if low >= half {
+                let mag = modulus - low;
+                terms.push((shift, true, mag as usize));
+                u += BigUint::from(mag);
+            } else {
+                terms.push((shift, false, low as usize));
+                u -= BigUint::from(low);
+            }
+        }
+        u >>= 1;
+        shift += 1;
+    }
+
+    terms
+}
+
+/// Build odd multiples `1*a, 3*a, ..., max_odd*a`, truncated to `max_width` bits.
+fn build_odd_multiples<C: CircuitContext>(
+    circuit: &mut C,
+    a: &BigIntWires,
+    max_odd: usize,
+    max_width: usize,
+) -> Vec<BigIntWires> {
+    let a_trunc = if a.len() > max_width {
+        BigIntWires {
+            bits: a.bits[..max_width].to_vec(),
+        }
+    } else {
+        a.clone()
+    };
+    let mut multiples = vec![a_trunc.clone()];
+    if max_odd <= 1 {
+        return multiples;
+    }
+
+    // 2*a, keeping at most max_width bits.
+    let mut two_a_bits = Vec::with_capacity((a_trunc.len() + 1).min(max_width));
+    two_a_bits.push(FALSE_WIRE);
+    let copy_len = a_trunc.len().min(max_width.saturating_sub(1));
+    two_a_bits.extend_from_slice(&a_trunc.bits[..copy_len]);
+    let two_a = BigIntWires { bits: two_a_bits };
+
+    let mut cur = a_trunc;
+    for _ in (3..=max_odd).step_by(2) {
+        let target_len = cur.len().max(two_a.len());
+        let mut lhs = cur.bits.clone();
+        lhs.resize(target_len, FALSE_WIRE);
+        let mut rhs = two_a.bits.clone();
+        rhs.resize(target_len, FALSE_WIRE);
+        let mut next = add::add(
+            circuit,
+            &BigIntWires { bits: lhs },
+            &BigIntWires { bits: rhs },
+        );
+        if next.len() > max_width {
+            next.bits.truncate(max_width);
+        }
+        cur = next.clone();
+        multiples.push(next);
+    }
+
+    multiples
+}
+
+/// Accumulate `sum_{(shift, mag)} (multiples[(mag-1)/2] << shift)` modulo `2^width`.
+fn accumulate_shifted_terms<C: CircuitContext>(
+    circuit: &mut C,
+    terms: &[(usize, usize)],
+    multiples: &[BigIntWires],
+    width: usize,
+) -> BigIntWires {
+    let mut acc = vec![FALSE_WIRE; width];
+    let mut acc_len = 0usize;
+
+    for &(shift, mag) in terms {
+        if shift >= width {
+            continue;
+        }
+        let m = &multiples[(mag - 1) / 2];
+        let term_len = m.len().min(width - shift);
+        if term_len == 0 {
+            continue;
+        }
+        if shift >= acc_len {
+            acc[shift..shift + term_len].copy_from_slice(&m.bits[..term_len]);
+            acc_len = shift + term_len;
+        } else {
+            let overlap = (acc_len - shift).min(term_len);
+            let sum = add::add(
+                circuit,
+                &BigIntWires {
+                    bits: acc[shift..shift + overlap].to_vec(),
+                },
+                &BigIntWires {
+                    bits: m.bits[..overlap].to_vec(),
+                },
+            );
+            acc[shift..shift + overlap].copy_from_slice(&sum.bits[..overlap]);
+            let mut carry = sum.bits[overlap];
+            if term_len > overlap {
+                let mut tail = m.bits[overlap..term_len].to_vec();
+                carry = ripple_carry(circuit, &mut tail, carry);
+                acc[shift + overlap..shift + term_len].copy_from_slice(&tail);
+                if shift + term_len < width {
+                    acc[shift + term_len] = carry;
+                    acc_len = shift + term_len + 1;
+                } else {
+                    acc_len = width;
+                }
+            } else {
+                let end = acc_len;
+                let final_carry = ripple_carry(circuit, &mut acc[shift + overlap..end], carry);
+                if end < width {
+                    acc[end] = final_carry;
+                    acc_len = end + 1;
+                }
+            }
+        }
+    }
+
+    BigIntWires { bits: acc }
+}
+
+/// Compute `(a * c) mod 2^width` using signed w-NAF.
+///
+/// `pos` and `neg` are accumulated modulo `2^width`. Because
+/// `c = sum(pos_terms) - sum(neg_terms)` holds exactly in `Z`,
+/// `(pos - neg) mod 2^width == (a * c) mod 2^width`. For `mul_by_constant`
+/// (`width = 2 * len`), `a * c < 2^(2 * len)`, so `sub_without_borrow`
+/// yields the exact `2 * len`-bit product even when `pos` wraps past
+/// `2^(2 * len)` on overhang constants.
+fn mul_by_constant_wnaf<C: CircuitContext>(
+    circuit: &mut C,
+    a: &BigIntWires,
+    c: &BigUint,
+    width: usize,
+) -> BigIntWires {
+    let wnaf = compute_wnaf(c, WNAF_WINDOW);
+    if wnaf.is_empty() {
+        return BigIntWires {
+            bits: vec![FALSE_WIRE; width],
+        };
+    }
+
+    let mut pos_terms = Vec::new();
+    let mut neg_terms = Vec::new();
+    let mut max_odd = 1usize;
+    for (shift, is_neg, mag) in wnaf {
+        if shift >= width {
+            continue;
+        }
+        max_odd = max_odd.max(mag);
+        if is_neg {
+            neg_terms.push((shift, mag));
+        } else {
+            pos_terms.push((shift, mag));
+        }
+    }
+    if pos_terms.is_empty() && neg_terms.is_empty() {
+        return BigIntWires {
+            bits: vec![FALSE_WIRE; width],
+        };
+    }
+
+    let multiples = build_odd_multiples(circuit, a, max_odd, width);
+    let pos = accumulate_shifted_terms(circuit, &pos_terms, &multiples, width);
+    if neg_terms.is_empty() {
+        return pos;
+    }
+    let neg = accumulate_shifted_terms(circuit, &neg_terms, &multiples, width);
+    add::sub_without_borrow(circuit, &pos, &neg)
+}
+
 #[bn_component(arity = "a.len() * 2", offcircuit_args = "c")]
 pub fn mul_by_constant<C: CircuitContext>(
     circuit: &mut C,
@@ -212,30 +511,11 @@ pub fn mul_by_constant<C: CircuitContext>(
     c: &BigUint,
 ) -> BigIntWires {
     let len = a.len();
-
-    // Running accumulator: 2*len bits, starts at zero.
-    let mut acc = vec![FALSE_WIRE; len * 2];
-
-    super::bits_from_biguint_with_len(c, len)
-        .expect("constant must fit into `len` bits")
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, bit)| if bit { Some(i) } else { None })
-        .for_each(|i| {
-            let addition_wires = acc[i..(i + len)].to_vec();
-
-            let new_bits = add::add(
-                circuit,
-                a,
-                &BigIntWires {
-                    bits: addition_wires,
-                },
-            );
-
-            acc[i..(i + len + 1)].clone_from_slice(&new_bits.bits[..((i + len - i) + 1)]);
-        });
-
-    BigIntWires { bits: acc }
+    assert!(
+        c.bits() as usize <= len,
+        "constant must fit into `len` bits"
+    );
+    mul_by_constant_wnaf(circuit, a, c, len * 2)
 }
 
 #[bn_component(arity = "power", offcircuit_args = "c,power")]
@@ -245,87 +525,15 @@ pub fn mul_by_constant_modulo_power_two<C: CircuitContext>(
     c: &BigUint,
     power: usize,
 ) -> BigIntWires {
-    const PER_CHUNK: usize = 8;
-
     let len = a.len();
     assert!(power < 2 * len, "power must be < 2*len");
-
-    // Collect indices of 1-bits, but only those that can affect the lower `power` bits.
-    let ones: Vec<usize> = super::bits_from_biguint_with_len(c, len)
-        .expect("constant must fit into `len` bits")
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, bit)| (i < power && bit).then_some(i))
-        .collect();
-
-    // Running accumulator of size `power` (we work modulo 2^power).
-    let mut result_bits = vec![FALSE_WIRE; power];
-
-    if ones.is_empty() {
-        return BigIntWires { bits: result_bits };
-    }
-
-    // Process the 1-bits in chunks to keep each child frame small.
-    for (chunk_idx, chunk) in ones.chunks(PER_CHUNK).enumerate() {
-        // Move current accumulator into the child and also pass `a` wires.
-        let prev = result_bits;
-
-        // Own the chunk indices to avoid lifetime fuss.
-        let chunk_indices: Vec<usize> = chunk.to_vec();
-
-        let input_wires_len = a.len() + prev.len();
-        let a_len_bytes = a.len().to_le_bytes();
-        let power_bytes = power.to_le_bytes();
-        let chunk_idx_bytes = chunk_idx.to_le_bytes();
-
-        result_bits = circuit.with_named_child(
-            crate::component_key!(
-                "mul_by_const_mod_2p",
-                a_len = &a_len_bytes[..],
-                power = &power_bytes[..],
-                chunk_idx = &chunk_idx_bytes[..];
-                power,
-                input_wires_len
-            ),
-            (a.bits.clone(), prev),
-            move |ctx, inputs| {
-                let (a, mut res) = inputs.clone();
-                let a = BigIntWires { bits: a };
-
-                for &i in &chunk_indices {
-                    // We can only add as many bits as fit before `power`.
-                    let number_of_bits = (power - i).min(len);
-                    if number_of_bits == 0 {
-                        continue; // nothing contributes beyond power
-                    }
-
-                    // Add low `number_of_bits` of `a` into res[i..] (i.e. (a & ((1<<nb)-1)) << i)
-                    let a_slice = BigIntWires {
-                        bits: a.bits[0..number_of_bits].to_vec(),
-                    };
-                    let addition_wires = BigIntWires {
-                        bits: res[i..(i + number_of_bits)].to_vec(),
-                    };
-
-                    let new_bits = add::add(ctx, &a_slice, &addition_wires);
-
-                    // Write back; carry may spill one extra bit if it still lies under `power`.
-                    if i + number_of_bits < power {
-                        res[i..(i + number_of_bits + 1)].copy_from_slice(&new_bits.bits);
-                    } else {
-                        // The +1 would exceed `power`; drop the final carry bit.
-                        res[i..(i + number_of_bits)]
-                            .copy_from_slice(&new_bits.bits[..number_of_bits]);
-                    }
-                }
-
-                res
-            },
-            power,
-        );
-    }
-
-    BigIntWires { bits: result_bits }
+    assert!(
+        c.bits() as usize <= len,
+        "constant must fit into `len` bits"
+    );
+    let mask = (BigUint::from(1u8) << power) - 1u8;
+    let c_mod = c & mask;
+    mul_by_constant_wnaf(circuit, a, &c_mod, power)
 }
 
 #[cfg(test)]
@@ -969,6 +1177,142 @@ mod tests {
                 naive_gc,
                 karatsuba_gc
             );
+        }
+    }
+
+    /// Verify that the policy in `square` selects the minimal non-free (AND)
+    /// gate count compared to pure naive vs pure karatsuba for lengths
+    /// 1..=300.
+    #[test]
+    fn karatsuba_square_policy_chooses_min_and_gates_up_to_300() {
+        use crate::circuit::StreamingResult;
+
+        fn and_count_for<F>(n_bits: usize, op: F) -> u64
+        where
+            F: Fn(&mut Execute, &BigIntWires) -> BigIntWires,
+        {
+            let input = Input::<1>::new(n_bits, [1]);
+
+            let result: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                CircuitBuilder::streaming_execute(input, 200_000, |root, input| {
+                    let [a] = input;
+                    op(root, a).to_wires_vec()
+                });
+
+            result.gate_count.nonfree_gate_count()
+        }
+
+        for len in 1..=300 {
+            let naive_and = and_count_for(len, super::square_naive);
+            let karatsuba_and = and_count_for(len, super::square_karatsuba);
+            let selected_and = and_count_for(len, super::square);
+
+            let best = naive_and.min(karatsuba_and);
+            assert!(
+                selected_and == best,
+                "len={}: selected={} naive={} karatsuba={}",
+                len,
+                selected_and,
+                naive_and,
+                karatsuba_and
+            );
+        }
+    }
+
+    #[test]
+    fn test_square_matches_exact_product() {
+        use crate::circuit::StreamingResult;
+
+        for n_bits in [1, 2, 3, 4, 5, 15, 21, 22, 31, 48] {
+            let max = (BigUint::from(1u8) << n_bits) - 1u8;
+            let mid = (BigUint::from(1u8) << (n_bits - 1)) | BigUint::from(1u8);
+            for a_val in [BigUint::ZERO, BigUint::from(1u8), mid, max] {
+                let input = Input {
+                    len: n_bits,
+                    bns: [a_val.clone()],
+                };
+                let expected = &a_val * &a_val;
+                let res: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                    CircuitBuilder::streaming_execute(input, 200_000, |root, input| {
+                        let [a] = input;
+                        super::square(root, a).to_wires_vec()
+                    });
+                let got = BigUint::from_bytes_le(
+                    &res.output_value
+                        .chunks(8)
+                        .map(|c| {
+                            c.iter()
+                                .enumerate()
+                                .fold(0u8, |acc, (i, &b)| acc | ((b as u8) << i))
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                assert_eq!(got, expected, "square mismatch for n={n_bits}, a={a_val}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_mul_by_constant_wnaf_overhang_edge_cases() {
+        use ark_bls12_381::Fq as NativeFq;
+        use ark_ff::PrimeField;
+
+        use crate::circuit::StreamingResult;
+
+        fn decode_le_bits(bits: &[bool]) -> BigUint {
+            BigUint::from_bytes_le(
+                &bits
+                    .chunks(8)
+                    .map(|c| {
+                        c.iter()
+                            .enumerate()
+                            .fold(0u8, |acc, (i, &b)| acc | ((b as u8) << i))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+
+        let n_bits = 381usize;
+        let max_a = (BigUint::from(1u8) << n_bits) - 1u8;
+        let overhang_c = &max_a - (BigUint::from(1u8) << 374usize);
+        let modulus = BigUint::from(NativeFq::MODULUS);
+        let mask = max_a.clone();
+        for (a_val, c_val) in [
+            (max_a.clone(), max_a.clone()),
+            (max_a.clone(), overhang_c.clone()),
+            (BigUint::from(0u8), overhang_c.clone()),
+            (BigUint::from(1u8), max_a.clone()),
+        ] {
+            let input = Input {
+                len: n_bits,
+                bns: [a_val.clone()],
+            };
+            let expected = &a_val * &c_val;
+            let res: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                CircuitBuilder::streaming_execute(input, 200_000, |root, input| {
+                    let [a] = input;
+                    super::mul_by_constant(root, a, &c_val).to_wires_vec()
+                });
+            assert_eq!(decode_le_bits(&res.output_value), expected);
+        }
+
+        for (a_val, c_val) in [
+            (max_a.clone(), max_a.clone()),
+            (max_a.clone(), overhang_c.clone()),
+            (max_a.clone(), modulus.clone()),
+            (modulus.clone() - 1u8, modulus.clone()),
+        ] {
+            let input = Input {
+                len: n_bits,
+                bns: [a_val.clone()],
+            };
+            let expected = (&a_val * &c_val) & &mask;
+            let res: StreamingResult<ExecuteMode, _, Vec<bool>> =
+                CircuitBuilder::streaming_execute(input, 200_000, |root, input| {
+                    let [a] = input;
+                    super::mul_by_constant_modulo_power_two(root, a, &c_val, n_bits).to_wires_vec()
+                });
+            assert_eq!(decode_le_bits(&res.output_value), expected);
         }
     }
 }
