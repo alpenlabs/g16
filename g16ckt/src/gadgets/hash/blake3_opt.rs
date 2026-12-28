@@ -765,7 +765,7 @@ mod gate_cost {
 
         fn with_named_child<I: WiresObject, O: FromWires>(
             &mut self,
-            _key: [u8; 8],
+            _key: crate::circuit::ComponentKey,
             inputs: I,
             f: impl Fn(&mut Self, &I) -> O,
             _arity: usize,

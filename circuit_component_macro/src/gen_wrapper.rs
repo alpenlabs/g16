@@ -139,9 +139,21 @@ pub fn generate_wrapper(sig: &ComponentSignature, original_fn: &ItemFn) -> Resul
     // Use the original context parameter type from the signature
     let context_param_type = &sig.context_param.ty;
 
-    // Generate key generation code based on whether there are ignored parameters
-    let key_generation = if sig.ignored_params.is_empty() {
-        // No ignored params: just use the component name
+    // Collect any const generic parameter identifiers so they are always hashed into ComponentKey.
+    let const_generic_idents: Vec<Ident> = original_fn
+        .sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Const(c) => Some(c.ident.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Generate key generation code based on ignored parameters and const generics.
+    let key_generation = if sig.ignored_params.is_empty() && const_generic_idents.is_empty() {
+        // No ignored params or const generics: just use the component name
         quote! {
             crate::circuit::generate_component_key(
                 concat!(module_path!(), "::", #fn_name_str),
@@ -165,6 +177,12 @@ pub fn generate_wrapper(sig: &ComponentSignature, original_fn: &ItemFn) -> Resul
 
                 // Collect parameter bytes
                 let mut __params = Vec::new();
+                #(
+                    __params.push((
+                        concat!("const::", stringify!(#const_generic_idents)),
+                        (#const_generic_idents).to_key_bytes()
+                    ));
+                )*
                 #(
                     __params.push((
                         stringify!(#ignored_param_names),

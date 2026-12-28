@@ -11,7 +11,7 @@ mod circuit_context_trait;
 pub use circuit_context_trait::{CircuitContext, FALSE_WIRE, TRUE_WIRE};
 
 mod component_key;
-pub use component_key::{generate_component_key, hash_param};
+pub use component_key::{ComponentKey, generate_component_key, hash_param};
 
 mod offcircuit_param;
 pub use offcircuit_param::OffCircuitParam;

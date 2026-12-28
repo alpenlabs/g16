@@ -97,8 +97,9 @@ pub fn bn_component(args: TokenStream, input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(args with Punctuated::<Meta, Token![,]>::parse_terminated);
     let input_fn = parse_macro_input!(input as ItemFn);
 
-    // Extract arity expression from arguments
+    // Extract arity expression and optional discriminator expression from arguments
     let mut arity_expr: Option<Expr> = None;
+    let mut discriminator_expr: Option<Expr> = None;
     let mut other_args = Punctuated::new();
 
     for arg in args {
@@ -128,6 +129,27 @@ pub fn bn_component(args: TokenStream, input: TokenStream) -> TokenStream {
                     _ => arity_expr = Some(value),
                 }
             }
+            Meta::NameValue(MetaNameValue { path, value, .. })
+                if path.is_ident("discriminator") =>
+            {
+                match &value {
+                    Expr::Lit(expr_lit) => match &expr_lit.lit {
+                        Lit::Str(lit_str) => match parse_str::<Expr>(&lit_str.value()) {
+                            Ok(parsed_expr) => discriminator_expr = Some(parsed_expr),
+                            Err(e) => {
+                                return syn::Error::new_spanned(
+                                    lit_str,
+                                    format!("Failed to parse discriminator expression: {}", e),
+                                )
+                                .to_compile_error()
+                                .into();
+                            }
+                        },
+                        _ => discriminator_expr = Some(value),
+                    },
+                    _ => discriminator_expr = Some(value),
+                }
+            }
             other => other_args.push(other),
         }
     }
@@ -145,10 +167,12 @@ pub fn bn_component(args: TokenStream, input: TokenStream) -> TokenStream {
     };
 
     match ComponentSignature::parse(&input_fn, &other_args) {
-        Ok(sig) => match generate_bn_wrapper(&sig, &input_fn, &arity_expr) {
-            Ok(tokens) => tokens.into(),
-            Err(err) => err.to_compile_error().into(),
-        },
+        Ok(sig) => {
+            match generate_bn_wrapper(&sig, &input_fn, &arity_expr, discriminator_expr.as_ref()) {
+                Ok(tokens) => tokens.into(),
+                Err(err) => err.to_compile_error().into(),
+            }
+        }
         Err(err) => err.to_compile_error().into(),
     }
 }

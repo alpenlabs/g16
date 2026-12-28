@@ -96,7 +96,7 @@ pub trait Fp254Impl {
         bigint::equal_constant(circuit, a, &BigUint::from(b.into_bigint()))
     }
 
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn add<C: CircuitContext>(circuit: &mut C, a: &BigIntWires, b: &BigIntWires) -> BigIntWires {
         assert_eq!(a.len(), Self::N_BITS);
         assert_eq!(b.len(), Self::N_BITS);
@@ -116,7 +116,11 @@ pub trait Fp254Impl {
         bigint::select(circuit, &wires1, &wires2, s)
     }
 
-    #[bn_component(arity = "Self::N_BITS", offcircuit_args = "b")]
+    #[bn_component(
+        arity = "Self::N_BITS",
+        offcircuit_args = "b",
+        discriminator = "Self::MODULUS"
+    )]
     fn add_constant<C: CircuitContext>(
         circuit: &mut C,
         a: &BigIntWires,
@@ -143,7 +147,7 @@ pub trait Fp254Impl {
     }
 
     /// Field subtraction: (a - b) mod p
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn sub<C: CircuitContext>(circuit: &mut C, a: &BigIntWires, b: &BigIntWires) -> BigIntWires {
         assert_eq!(a.len(), Self::N_BITS);
         assert_eq!(b.len(), Self::N_BITS);
@@ -153,7 +157,7 @@ pub trait Fp254Impl {
     }
 
     /// Field negation: (-a) mod p
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn neg<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
         assert_eq!(a.len(), Self::N_BITS);
 
@@ -177,7 +181,7 @@ pub trait Fp254Impl {
     }
 
     /// Field doubling: (2 * a) mod p
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn double<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
         assert_eq!(a.len(), Self::N_BITS);
 
@@ -200,7 +204,7 @@ pub trait Fp254Impl {
     }
 
     /// Field halving: (a / 2) mod p
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn half<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
         assert_eq!(a.len(), Self::N_BITS);
 
@@ -260,7 +264,11 @@ pub trait Fp254Impl {
     ///
     /// # Returns
     /// Product in Montgomery form
-    #[bn_component(arity = "Self::N_BITS", offcircuit_args = "b")]
+    #[bn_component(
+        arity = "Self::N_BITS",
+        offcircuit_args = "b",
+        discriminator = "Self::MODULUS"
+    )]
     fn mul_by_constant_montgomery<C: CircuitContext>(
         circuit: &mut C,
         a: &BigIntWires,
@@ -311,7 +319,7 @@ pub trait Fp254Impl {
     ///
     /// # Returns
     /// Single-width (254-bit) result in Montgomery form
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn montgomery_reduce<C: CircuitContext>(circuit: &mut C, x: &BigIntWires) -> BigIntWires {
         assert_eq!(x.len(), 2 * Self::N_BITS);
 
@@ -342,7 +350,7 @@ pub trait Fp254Impl {
     }
 
     /// Modular inverse using extended Euclidean algorithm
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn inverse<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
         assert_eq!(a.len(), Self::N_BITS);
 
@@ -416,9 +424,16 @@ pub trait Fp254Impl {
 
         for chunk in (0..2 * Self::N_BITS).chunks(PER_CHUNK).into_iter() {
             let chunk = chunk.into_iter().collect::<Vec<_>>();
+            let chunk_len_bytes = (chunk.len() as u64).to_le_bytes();
 
             input = circuit.with_named_child(
-                crate::component_key!("inverse_iteration", 5 * Self::N_BITS, 5 * Self::N_BITS),
+                crate::component_key!(
+                    "inverse_iteration",
+                    modulus = Self::MODULUS.as_bytes(),
+                    chunk_len = &chunk_len_bytes[..];
+                    5 * Self::N_BITS,
+                    5 * Self::N_BITS
+                ),
                 input,
                 |circuit, input| {
                     let IterationContext {
@@ -558,6 +573,7 @@ pub trait Fp254Impl {
         let s = circuit.with_named_child(
             crate::component_key!(
                 "inverse::divide_result_by_even_part",
+                modulus = Self::MODULUS.as_bytes();
                 2 * Self::N_BITS,
                 s.len() + even_part.len()
             ),
@@ -573,12 +589,15 @@ pub trait Fp254Impl {
                 {
                     let chunk = chunk.collect::<Vec<_>>();
 
-                    let chunk_idx_bytes = chunk_idx.to_le_bytes();
+                    let chunk_idx_bytes = (chunk_idx as u64).to_le_bytes();
+                    let chunk_len_bytes = (chunk.len() as u64).to_le_bytes();
 
                     let (new_s, new_even_part) = circuit.with_named_child(
                         crate::component_key!(
                             "inverse::divide_result_by_even_part::chunk",
-                            chunk_idx = &chunk_idx_bytes[..] ;
+                            modulus = Self::MODULUS.as_bytes(),
+                            chunk_idx = &chunk_idx_bytes[..],
+                            chunk_len = &chunk_len_bytes[..];
                             2 * Self::N_BITS,
                             s.len() + even_part.len()
                         ),
@@ -623,6 +642,7 @@ pub trait Fp254Impl {
         circuit.with_named_child(
             crate::component_key!(
                 "inverse::divide_result_by_2^k",
+                modulus = Self::MODULUS.as_bytes();
                 2 * Self::N_BITS,
                 input_wires_len
             ),
@@ -633,10 +653,13 @@ pub trait Fp254Impl {
                 // divide result by 2^k
                 for chunk in (0..2 * Self::N_BITS).chunks(PER_CHUNK).into_iter() {
                     let chunk = chunk.collect::<Vec<_>>();
+                    let chunk_len_bytes = (chunk.len() as u64).to_le_bytes();
 
                     let (new_s, new_k) = circuit.with_named_child(
                         crate::component_key!(
                             "inverse::divide_result_by_2^k::chunk",
+                            modulus = Self::MODULUS.as_bytes(),
+                            chunk_len = &chunk_len_bytes[..];
                             2 * Self::N_BITS,
                             s.len() + k.len()
                         ),
@@ -700,7 +723,11 @@ pub trait Fp254Impl {
     }
 
     /// Exponentiation by constant in Montgomery form
-    #[bn_component(arity = "Self::N_BITS", offcircuit_args = "exp")]
+    #[bn_component(
+        arity = "Self::N_BITS",
+        offcircuit_args = "exp",
+        discriminator = "Self::MODULUS"
+    )]
     fn exp_by_constant_montgomery<C: CircuitContext>(
         circuit: &mut C,
         a: &BigIntWires,
@@ -739,14 +766,14 @@ pub trait Fp254Impl {
         result.clone()
     }
 
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn triple<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
         assert_eq!(a.len(), Self::N_BITS);
         let a_2 = Self::double(circuit, a);
         Self::add(circuit, &a_2, a)
     }
 
-    #[bn_component(arity = "Self::N_BITS")]
+    #[bn_component(arity = "Self::N_BITS", discriminator = "Self::MODULUS")]
     fn div6<C: CircuitContext>(circuit: &mut C, a: &BigIntWires) -> BigIntWires {
         assert_eq!(a.len(), Self::N_BITS);
 

@@ -12,18 +12,19 @@ const DEFAULT_CAPACITY: usize = 5_000;
 
 #[derive(Debug)]
 struct Entry {
-    key_u64: u64,
+    key: ComponentKey,
     value: ComponentMetaTemplate,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
 /// Single-threaded LRU pool for component templates (by entry count).
-/// - Keys are 8-byte arrays mapped to `u64` for compact, fast hashing.
+/// - Keys are 32-byte BLAKE3 digests (`ComponentKey`); full 32-byte equality is checked on lookup,
+///   while bucket hashing reads the first 8 already-uniform BLAKE3 bytes directly.
 /// - Operations are O(1): get promotes to MRU; insert evicts LRU on overflow.
 #[derive(Debug)]
 pub struct ComponentTemplatePool {
-    map: HashMap<u64, usize, IdentityBuildHasher>,
+    map: HashMap<ComponentKey, usize, FirstU64BuildHasher>,
     entries: Slab<Entry>,
     head: Option<usize>, // MRU
     tail: Option<usize>, // LRU
@@ -38,7 +39,7 @@ impl ComponentTemplatePool {
     pub fn with_capacity(capacity: usize) -> Self {
         assert!(capacity > 0, "capacity must be > 0");
         Self {
-            map: HashMap::with_hasher(IdentityBuildHasher),
+            map: HashMap::with_hasher(FirstU64BuildHasher),
             entries: Slab::with_capacity(capacity),
             head: None,
             tail: None,
@@ -70,8 +71,7 @@ impl ComponentTemplatePool {
 
     /// Get and promote to MRU.
     pub fn get(&mut self, key: &ComponentKey) -> Option<&ComponentMetaTemplate> {
-        let k = key_to_u64(*key);
-        let idx = *self.map.get(&k)?;
+        let idx = *self.map.get(key)?;
         self.move_to_front(idx);
         // Safe: idx still valid
         Some(&self.entries[idx].value)
@@ -83,8 +83,7 @@ impl ComponentTemplatePool {
         key: ComponentKey,
         value: ComponentMetaTemplate,
     ) -> Option<ComponentMetaTemplate> {
-        let k = key_to_u64(key);
-        if let Some(&idx) = self.map.get(&k) {
+        if let Some(&idx) = self.map.get(&key) {
             // Update value, promote to front
             let old = std::mem::replace(&mut self.entries[idx].value, value);
             self.move_to_front(idx);
@@ -97,13 +96,13 @@ impl ComponentTemplatePool {
         }
 
         let idx = self.entries.insert(Entry {
-            key_u64: k,
+            key,
             value,
             prev: None,
             next: None,
         });
         self.attach_to_front(idx);
-        self.map.insert(k, idx);
+        self.map.insert(key, idx);
         None
     }
 
@@ -112,8 +111,7 @@ impl ComponentTemplatePool {
     where
         F: FnOnce() -> ComponentMetaTemplate,
     {
-        let k = key_to_u64(key);
-        if let Some(&idx) = self.map.get(&k) {
+        if let Some(&idx) = self.map.get(&key) {
             self.move_to_front(idx);
             return &self.entries[idx].value;
         }
@@ -124,13 +122,13 @@ impl ComponentTemplatePool {
 
         let value = make();
         let idx = self.entries.insert(Entry {
-            key_u64: k,
+            key,
             value,
             prev: None,
             next: None,
         });
         self.attach_to_front(idx);
-        self.map.insert(k, idx);
+        self.map.insert(key, idx);
         &self.entries[idx].value
     }
 
@@ -195,7 +193,7 @@ impl ComponentTemplatePool {
             }
             self.tail = prev;
 
-            let key = self.entries[lru_idx].key_u64;
+            let key = self.entries[lru_idx].key;
             self.map.remove(&key);
             self.entries.remove(lru_idx);
         }
@@ -208,39 +206,38 @@ impl Default for ComponentTemplatePool {
     }
 }
 
-#[inline]
-fn key_to_u64(k: ComponentKey) -> u64 {
-    u64::from_le_bytes(k)
-}
-
-// Identity hasher for u64 keys: avoids SipHash overhead on hot path
+// Fast hasher for pre-hashed 32-byte BLAKE3 keys: uses the first 8 bytes directly as bucket index,
+// while HashMap verifies full 32-byte equality on every lookup.
 #[derive(Default, Clone)]
-struct IdentityBuildHasher;
+struct FirstU64BuildHasher;
 
-struct IdentityHasher(u64);
+struct FirstU64Hasher(u64);
 
-impl BuildHasher for IdentityBuildHasher {
-    type Hasher = IdentityHasher;
+impl BuildHasher for FirstU64BuildHasher {
+    type Hasher = FirstU64Hasher;
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        IdentityHasher(0)
+        FirstU64Hasher(0)
     }
 }
 
-impl Hasher for IdentityHasher {
+impl Hasher for FirstU64Hasher {
     #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        // FNV-1a for generic bytes (not used for u64 keys in practice)
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
+        if let Some(first8) = bytes.get(..8) {
+            self.0 = u64::from_le_bytes(first8.try_into().expect("slice length is 8"));
+        } else {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            self.0 = h;
         }
-        self.0 = h;
     }
     #[inline]
     fn write_u64(&mut self, i: u64) {
@@ -253,7 +250,9 @@ mod tests {
     use super::*;
 
     fn make_key(i: u64) -> ComponentKey {
-        i.to_le_bytes()
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&i.to_le_bytes());
+        k
     }
 
     fn tmpl_empty() -> ComponentMetaTemplate {

@@ -10,8 +10,8 @@ path = "src/main.rs"
 [dependencies]
 sp1-verifier = { version = "=6.9.0", features = ["ark"] }
 
-ckt-fmtv5-types = { git = "https://github.com/alpenlabs/ckt", tag = "v0.4.0", features = ["v5"] }
-ckt-lvl = { git = "https://github.com/alpenlabs/ckt", tag = "v0.4.0" }
+ckt-fmtv5-types = { git = "https://github.com/alpenlabs/ckt", rev = "75c101bfc68abe1abbe7b3f60c21802cc4971a8c", features = ["v5"] }
+ckt-lvl = { git = "https://github.com/alpenlabs/ckt", rev = "75c101bfc68abe1abbe7b3f60c21802cc4971a8c" }
 
 ark-serialize = "0.5.0"
 

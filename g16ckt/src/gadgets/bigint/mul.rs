@@ -274,14 +274,16 @@ pub fn mul_by_constant_modulo_power_two<C: CircuitContext>(
         let chunk_indices: Vec<usize> = chunk.to_vec();
 
         let input_wires_len = a.len() + prev.len();
-        let a_len_bytes = a.len().to_le_bytes();
-        let power_bytes = power.to_le_bytes();
-        let chunk_idx_bytes = chunk_idx.to_le_bytes();
+        let a_len_bytes = (a.len() as u64).to_le_bytes();
+        let c_bytes = c.to_bytes_le();
+        let power_bytes = (power as u64).to_le_bytes();
+        let chunk_idx_bytes = (chunk_idx as u64).to_le_bytes();
 
         result_bits = circuit.with_named_child(
             crate::component_key!(
                 "mul_by_const_mod_2p",
                 a_len = &a_len_bytes[..],
+                c = &c_bytes[..],
                 power = &power_bytes[..],
                 chunk_idx = &chunk_idx_bytes[..];
                 power,

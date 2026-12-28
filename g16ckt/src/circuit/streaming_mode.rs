@@ -12,7 +12,7 @@ use crate::{
     core::gate_type::GateCount,
     storage::Credits,
 };
-const ROOT_KEY: ComponentKey = [0u8; 8];
+const ROOT_KEY: ComponentKey = [0u8; 32];
 
 /// Generic streaming context that holds mode-specific evaluation logic
 /// along with shared infrastructure (storage, templates, component stack).
@@ -116,6 +116,45 @@ impl<M: CircuitMode> StreamingMode<M> {
             panic!()
         }
     }
+
+    /// Build an isolated execution context from collected metadata using `WiresObject::clone_from`
+    /// without requiring [`EncodeInput`], used for gadget capture probes.
+    pub fn into_capture_ctx<I: WiresObject>(
+        self,
+        mode: M,
+        inputs: &I,
+        meta_output_wires: &[WireId],
+    ) -> (Self, I) {
+        if let StreamingMode::MetadataPass(meta) = self {
+            let meta = meta.build(meta_output_wires);
+
+            let mut input_credits = vec![1; meta.get_input_len()];
+
+            let mut instance =
+                meta.to_instance(&vec![1; meta_output_wires.len()], |index, credits| {
+                    let rev_index = meta.get_input_len() - 1 - index;
+                    input_credits[rev_index] += credits.get();
+                });
+
+            instance.credits_stack.extend_from_slice(&input_credits);
+
+            let mut ctx = StreamingMode::ExecutionPass(StreamingContext {
+                mode,
+                stack: vec![instance],
+                templates: {
+                    let mut pool = ComponentTemplatePool::new();
+                    pool.insert(ROOT_KEY, meta);
+                    pool
+                },
+                gate_count: GateCount::default(),
+            });
+
+            let input_repr = inputs.clone_from(&mut || ctx.issue_wire());
+            (ctx, input_repr)
+        } else {
+            panic!("into_capture_ctx requires MetadataPass")
+        }
+    }
 }
 
 impl<M: CircuitMode> CircuitContext for StreamingMode<M> {
@@ -137,6 +176,9 @@ impl<M: CircuitMode> CircuitContext for StreamingMode<M> {
                 meta.add_gate(gate);
             }
             StreamingMode::ExecutionPass(ctx) => {
+                if ctx.mode.is_capture_aborted() {
+                    return;
+                }
                 ctx.gate_count.handle(gate.gate_type);
 
                 assert_ne!(gate.wire_a, WireId::UNREACHABLE);
@@ -169,6 +211,12 @@ impl<M: CircuitMode> CircuitContext for StreamingMode<M> {
                 O::from_wires(&mock_output).unwrap()
             }
             StreamingMode::ExecutionPass(ctx) => {
+                if ctx.mode.is_capture_aborted() {
+                    let dummy = vec![WireId::UNREACHABLE; arity];
+                    return O::from_wires(&dummy)
+                        .expect("FromWires accepts arity dummy wires during aborted capture");
+                }
+
                 debug!("with_named_child: enter name={key:?} arity={arity}");
 
                 // Extract per-output remaining-use counters and push to stack
@@ -179,6 +227,18 @@ impl<M: CircuitMode> CircuitContext for StreamingMode<M> {
                         .take(arity)
                         .collect::<Vec<_>>()
                 };
+
+                if let Some((output_wires, gate_delta)) = ctx.mode.try_intercept_child(
+                    key,
+                    &inputs,
+                    &input_wires,
+                    &pre_alloc_output_credits,
+                    arity,
+                    &f,
+                ) {
+                    ctx.gate_count.add_assign(&gate_delta);
+                    return O::from_wires(&output_wires).unwrap();
+                }
 
                 trace!("Start component {key:?} meta instantiation");
 
@@ -237,7 +297,9 @@ impl<M: CircuitMode> CircuitContext for StreamingMode<M> {
                 if let StreamingMode::ExecutionPass(ctx) = self {
                     let _used_child_meta = ctx.stack.pop();
                     #[cfg(test)]
-                    assert!(_used_child_meta.unwrap().is_empty());
+                    if !ctx.mode.is_capture_aborted() {
+                        assert!(_used_child_meta.unwrap().is_empty());
+                    }
                 }
 
                 debug!("with_named_child: exit name={key:?} arity={arity}");
@@ -259,6 +321,9 @@ impl<M: CircuitMode> StreamingContext<M> {
 
     /// Allocate a new wire with its initial remaining-use counter.
     pub fn issue_wire_with_credit(&mut self) -> (WireId, Credits) {
+        if self.mode.is_capture_aborted() {
+            return (WireId::UNREACHABLE, 0);
+        }
         let meta = self.stack.last_mut().unwrap();
 
         if let Some(credit) = meta.next_credit() {

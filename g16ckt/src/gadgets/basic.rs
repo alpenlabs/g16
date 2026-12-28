@@ -62,12 +62,17 @@ pub fn full_subtracter<C: CircuitContext>(
     (result, carry)
 }
 
+/// Selects `a` when `c` is true and `b` when `c` is false (`c ? a : b`).
+///
+/// Computes `b ^ (c & (a ^ b))` using 1 AND gate and 2 XOR gates.
 pub fn selector<C: CircuitContext>(circuit: &mut C, a: WireId, b: WireId, c: WireId) -> WireId {
-    let [d, f, g] = array::from_fn(|_| circuit.issue_wire());
-    circuit.add_gate(Gate::nand(a, c, d));
-    circuit.add_gate(Gate::and_variant(c, b, f, [true, false, true]));
-    circuit.add_gate(Gate::nand(d, f, g));
-    g
+    let [axb, masked, out] = array::from_fn(|_| circuit.issue_wire());
+
+    circuit.add_gate(Gate::new(GateType::Xor, a, b, axb));
+    circuit.add_gate(Gate::new(GateType::And, c, axb, masked));
+    circuit.add_gate(Gate::new(GateType::Xor, b, masked, out));
+
+    out
 }
 
 #[component(offcircuit_args = "w")]
@@ -110,7 +115,7 @@ mod tests {
     use test_log::test;
 
     use super::*;
-    use crate::circuit::CircuitBuilder;
+    use crate::circuit::{CircuitBuilder, FALSE_WIRE, TRUE_WIRE};
 
     #[test]
     fn not_not() {
@@ -304,7 +309,9 @@ mod tests {
         ];
 
         for ((a, b, c), expected_result) in test_cases {
-            let output = CircuitBuilder::streaming_execute::<[bool; 3], _, Vec<bool>>(
+            assert_eq!(expected_result, if c { a } else { b });
+
+            let result = CircuitBuilder::streaming_execute::<[bool; 3], _, Vec<bool>>(
                 [a, b, c],
                 10_000,
                 |circuit, wires| {
@@ -312,10 +319,146 @@ mod tests {
                     let result_wire = selector(circuit, a_wire, b_wire, c_wire);
                     vec![result_wire]
                 },
-            )
-            .output_value[0];
+            );
 
-            assert_eq!(output, expected_result);
+            assert_eq!(result.output_value[0], expected_result);
+            assert_eq!(result.gate_count.nonfree_gate_count(), 1);
+            assert_eq!(result.gate_count.total_gate_count(), 3);
+            assert_eq!(result.gate_count.0[GateType::And as usize], 1);
+            assert_eq!(result.gate_count.0[GateType::Xor as usize], 2);
+        }
+
+        // Aliased wire combinations: a == b, a == c, b == c, and a == b == c.
+        for x in [false, true] {
+            for y in [false, true] {
+                // a == b: c ? x : x == x
+                let ab_alias = CircuitBuilder::streaming_execute::<[bool; 2], _, Vec<bool>>(
+                    [x, y],
+                    10_000,
+                    |circuit, wires| {
+                        let [x_w, c_w] = *wires;
+                        vec![selector(circuit, x_w, x_w, c_w)]
+                    },
+                );
+                assert_eq!(ab_alias.output_value[0], x);
+                assert_eq!(ab_alias.gate_count.nonfree_gate_count(), 1);
+                assert_eq!(ab_alias.gate_count.total_gate_count(), 3);
+
+                // a == c: x ? x : y == x | y
+                let ac_alias = CircuitBuilder::streaming_execute::<[bool; 2], _, Vec<bool>>(
+                    [x, y],
+                    10_000,
+                    |circuit, wires| {
+                        let [x_w, b_w] = *wires;
+                        vec![selector(circuit, x_w, b_w, x_w)]
+                    },
+                );
+                assert_eq!(ac_alias.output_value[0], if x { x } else { y });
+                assert_eq!(ac_alias.gate_count.nonfree_gate_count(), 1);
+                assert_eq!(ac_alias.gate_count.total_gate_count(), 3);
+
+                // b == c: y ? x : y == x & y
+                let bc_alias = CircuitBuilder::streaming_execute::<[bool; 2], _, Vec<bool>>(
+                    [x, y],
+                    10_000,
+                    |circuit, wires| {
+                        let [a_w, y_w] = *wires;
+                        vec![selector(circuit, a_w, y_w, y_w)]
+                    },
+                );
+                assert_eq!(bc_alias.output_value[0], if y { x } else { y });
+                assert_eq!(bc_alias.gate_count.nonfree_gate_count(), 1);
+                assert_eq!(bc_alias.gate_count.total_gate_count(), 3);
+            }
+
+            // a == b == c: x ? x : x == x
+            let abc_alias = CircuitBuilder::streaming_execute::<[bool; 1], _, Vec<bool>>(
+                [x],
+                10_000,
+                |circuit, wires| {
+                    let [x_w] = *wires;
+                    vec![selector(circuit, x_w, x_w, x_w)]
+                },
+            );
+            assert_eq!(abc_alias.output_value[0], x);
+            assert_eq!(abc_alias.gate_count.nonfree_gate_count(), 1);
+            assert_eq!(abc_alias.gate_count.total_gate_count(), 3);
+        }
+
+        // Constant wire combinations (TRUE_WIRE / FALSE_WIRE in any subset of a, b, c).
+        #[derive(Clone, Copy)]
+        enum WireSource {
+            Dynamic(usize),
+            ConstFalse,
+            ConstTrue,
+        }
+
+        let sources = [
+            WireSource::Dynamic(0),
+            WireSource::ConstFalse,
+            WireSource::ConstTrue,
+        ];
+        for src_a in sources {
+            for src_b in [
+                WireSource::Dynamic(1),
+                WireSource::ConstFalse,
+                WireSource::ConstTrue,
+            ] {
+                for src_c in [
+                    WireSource::Dynamic(2),
+                    WireSource::ConstFalse,
+                    WireSource::ConstTrue,
+                ] {
+                    // Pure dynamic triple was already covered above; exercise every constant combo.
+                    if matches!(
+                        (src_a, src_b, src_c),
+                        (
+                            WireSource::Dynamic(_),
+                            WireSource::Dynamic(_),
+                            WireSource::Dynamic(_)
+                        )
+                    ) {
+                        continue;
+                    }
+
+                    for ((a, b, c), _) in test_cases {
+                        let resolve_val = |src: WireSource| match src {
+                            WireSource::Dynamic(0) => a,
+                            WireSource::Dynamic(1) => b,
+                            WireSource::Dynamic(2) => c,
+                            WireSource::ConstFalse => false,
+                            WireSource::ConstTrue => true,
+                            WireSource::Dynamic(_) => unreachable!(),
+                        };
+                        let resolve_wire = |src: WireSource, wires: &[WireId; 3]| match src {
+                            WireSource::Dynamic(idx) => wires[idx],
+                            WireSource::ConstFalse => FALSE_WIRE,
+                            WireSource::ConstTrue => TRUE_WIRE,
+                        };
+
+                        let expected = if resolve_val(src_c) {
+                            resolve_val(src_a)
+                        } else {
+                            resolve_val(src_b)
+                        };
+
+                        let result = CircuitBuilder::streaming_execute::<[bool; 3], _, Vec<bool>>(
+                            [a, b, c],
+                            10_000,
+                            |circuit, wires| {
+                                let wa = resolve_wire(src_a, wires);
+                                let wb = resolve_wire(src_b, wires);
+                                let wc = resolve_wire(src_c, wires);
+                                vec![selector(circuit, wa, wb, wc)]
+                            },
+                        );
+
+                        assert_eq!(result.output_value[0], expected);
+                        assert_eq!(result.gate_count.nonfree_gate_count(), 1);
+                        assert_eq!(result.gate_count.total_gate_count(), 3);
+                    }
+                }
+            }
         }
     }
 
@@ -384,7 +527,7 @@ mod tests {
             select: select_values,
         };
 
-        let output = CircuitBuilder::streaming_execute::<MuxInputs, _, Vec<bool>>(
+        let result = CircuitBuilder::streaming_execute::<MuxInputs, _, Vec<bool>>(
             inputs,
             10_000,
             |circuit, wires| {
@@ -394,9 +537,10 @@ mod tests {
                 let result_wire = multiplexer(circuit, &data_wires, &select_wires, 3);
                 vec![result_wire]
             },
-        )
-        .output_value[0];
+        );
 
-        assert_eq!(output, expected);
+        assert_eq!(result.output_value[0], expected);
+        assert_eq!(result.gate_count.nonfree_gate_count(), 7);
+        assert_eq!(result.gate_count.total_gate_count(), 21);
     }
 }

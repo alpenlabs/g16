@@ -9,7 +9,7 @@ use g16ckt::{
 };
 use tracing::info;
 
-use crate::modes::translate::TranslationMode;
+use g16gen::modes::translate::TranslationMode;
 
 const OUTPUT_FILE: &str = "g16.ckt";
 
