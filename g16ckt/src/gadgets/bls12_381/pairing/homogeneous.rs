@@ -27,6 +27,11 @@ impl G2HomProjective {
         }
     }
 
+    /// Return the homogeneous coordinates (X, Y, Z) representing (X/Z, Y/Z).
+    pub(super) fn coords(&self) -> (&Fq2, &Fq2, &Fq2) {
+        (&self.x, &self.y, &self.z)
+    }
+
     /// Double the accumulator and return (i, 3j, −h).
     pub fn double_in_place(&mut self, circuit: &mut impl CircuitContext) -> Fq6 {
         let xy = Fq2::mul_montgomery(circuit, &self.x, &self.y);
@@ -34,8 +39,11 @@ impl G2HomProjective {
         let b = Fq2::square_montgomery(circuit, &self.y);
         let c = Fq2::square_montgomery(circuit, &self.z);
         let triple_c = Fq2::triple(circuit, &c);
-        let coeff_b = Fq2::as_montgomery(g2::Config::COEFF_B);
-        let e = Fq2::mul_by_constant_montgomery(circuit, &triple_c, &coeff_b);
+        // BLS12-381 twist parameter B = 4(1 + u) = 4·ξ.
+        debug_assert_eq!(g2::Config::COEFF_B, NativeFq2::new(4u8.into(), 4u8.into()));
+        let xi_triple_c = Fq2::mul_by_nonresidue(circuit, &triple_c);
+        let twice = Fq2::double(circuit, &xi_triple_c);
+        let e = Fq2::double(circuit, &twice);
         let f = Fq2::triple(circuit, &e);
         let sum = Fq2::add(circuit, &b, &f);
         let g = Fq2::half(circuit, &sum);

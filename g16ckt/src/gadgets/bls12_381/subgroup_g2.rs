@@ -7,7 +7,7 @@ use crate::{CircuitContext, Gate, WireId, circuit::FALSE_WIRE, component};
 
 // Affine ψ on the M-twist, as in ark_bls12_381::g2::p_power_endomorphism.
 // For ξ = 1 + u the two factors are ξ^((1−p)/3) and ξ^((1−p)/2).
-fn psi(circuit: &mut impl CircuitContext, q: &G2Projective) -> (Fq2, Fq2) {
+pub(super) fn psi(circuit: &mut impl CircuitContext, q: &G2Projective) -> (Fq2, Fq2) {
     let psi_x = Fq6Config::FROBENIUS_COEFF_FP6_C1[1].inverse().unwrap();
     let psi_y = Fq12Config::FROBENIUS_COEFF_FP12_C1[3];
     let x = Fq2::conjugate(circuit, &q.x);

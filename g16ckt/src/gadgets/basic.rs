@@ -20,13 +20,13 @@ pub fn full_adder<C: CircuitContext>(
     b: WireId,
     c: WireId,
 ) -> (WireId, WireId) {
-    let [axc, bxc, result, t, carry] = array::from_fn(|_| circuit.issue_wire());
+    let [axb, bxc, result, t, carry] = array::from_fn(|_| circuit.issue_wire());
 
-    circuit.add_gate(Gate::new(GateType::Xor, a, c, axc));
+    circuit.add_gate(Gate::new(GateType::Xor, a, b, axb));
     circuit.add_gate(Gate::new(GateType::Xor, b, c, bxc));
-    circuit.add_gate(Gate::new(GateType::Xor, a, bxc, result));
-    circuit.add_gate(Gate::new(GateType::And, axc, bxc, t));
-    circuit.add_gate(Gate::new(GateType::Xor, c, t, carry));
+    circuit.add_gate(Gate::new(GateType::Xor, axb, c, result));
+    circuit.add_gate(Gate::new(GateType::And, axb, bxc, t));
+    circuit.add_gate(Gate::new(GateType::Xor, b, t, carry));
 
     (result, carry)
 }
@@ -62,12 +62,17 @@ pub fn full_subtracter<C: CircuitContext>(
     (result, carry)
 }
 
+/// Selects `a` when `c` is true and `b` when `c` is false (`c ? a : b`).
+///
+/// Computes `b ^ (c & (a ^ b))` using 1 AND gate and 2 XOR gates.
 pub fn selector<C: CircuitContext>(circuit: &mut C, a: WireId, b: WireId, c: WireId) -> WireId {
-    let [d, f, g] = array::from_fn(|_| circuit.issue_wire());
-    circuit.add_gate(Gate::nand(a, c, d));
-    circuit.add_gate(Gate::and_variant(c, b, f, [true, false, true]));
-    circuit.add_gate(Gate::nand(d, f, g));
-    g
+    let [axb, masked, out] = array::from_fn(|_| circuit.issue_wire());
+
+    circuit.add_gate(Gate::new(GateType::Xor, a, b, axb));
+    circuit.add_gate(Gate::new(GateType::And, c, axb, masked));
+    circuit.add_gate(Gate::new(GateType::Xor, b, masked, out));
+
+    out
 }
 
 #[component(offcircuit_args = "w")]

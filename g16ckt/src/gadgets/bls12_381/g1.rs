@@ -1,6 +1,3 @@
-use ark_bls12_381::g1;
-use ark_ec::short_weierstrass::SWCurveConfig;
-
 use super::Fq;
 use crate::{
     CircuitContext, Gate, WireId,
@@ -94,8 +91,8 @@ impl G1Projective {
         let z2 = Fq::square_montgomery(circuit, &p.z);
         let z4 = Fq::square_montgomery(circuit, &z2);
         let z6 = Fq::mul_montgomery(circuit, &z2, &z4);
-        let b = Fq::as_montgomery(g1::Config::COEFF_B);
-        let bz6 = Fq::mul_by_constant_montgomery(circuit, &z6, &b);
+        let two_z6 = Fq::double(circuit, &z6);
+        let bz6 = Fq::double(circuit, &two_z6);
         let rhs = Fq::add(circuit, &x3, &bz6);
         Fq::equal(circuit, &y2, &rhs)
     }
@@ -203,6 +200,81 @@ impl G1Projective {
         Self::select(circuit, &corrected, &sum, exception)
     }
 
+    fn add_mixed_montgomery_inner(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        bx: &Fq,
+        by: &Fq,
+    ) -> (Self, WireId) {
+        let z1_squared = Fq::square_montgomery(circuit, &a.z);
+        let u2 = Fq::mul_montgomery(circuit, bx, &z1_squared);
+        let z1_cubed = Fq::mul_montgomery(circuit, &z1_squared, &a.z);
+        let s2 = Fq::mul_montgomery(circuit, by, &z1_cubed);
+
+        let h = Fq::sub(circuit, &u2, &a.x);
+        let hh = Fq::square_montgomery(circuit, &h);
+        let two_hh = Fq::double(circuit, &hh);
+        let i = Fq::double(circuit, &two_hh);
+        let j = Fq::mul_montgomery(circuit, &h, &i);
+        let delta = Fq::sub(circuit, &s2, &a.y);
+        let r = Fq::double(circuit, &delta);
+        let v = Fq::mul_montgomery(circuit, &a.x, &i);
+
+        let r2 = Fq::square_montgomery(circuit, &r);
+        let difference = Fq::sub(circuit, &r2, &j);
+        let twice_v = Fq::double(circuit, &v);
+        let x = Fq::sub(circuit, &difference, &twice_v);
+        let vx = Fq::sub(circuit, &v, &x);
+        let product = Fq::mul_montgomery(circuit, &r, &vx);
+        let y1j = Fq::mul_montgomery(circuit, &a.y, &j);
+        let twice_y1j = Fq::double(circuit, &y1j);
+        let y = Fq::sub(circuit, &product, &twice_y1j);
+        let z1_plus_h = Fq::add(circuit, &a.z, &h);
+        let z1_plus_h_sq = Fq::square_montgomery(circuit, &z1_plus_h);
+        let z_sub = Fq::sub(circuit, &z1_plus_h_sq, &z1_squared);
+        let z = Fq::sub(circuit, &z_sub, &hh);
+
+        let zero = Fq::montgomery_constant(0u8.into());
+        let one = Fq::montgomery_constant(1u8.into());
+        let a_infinity = Fq::equal(circuit, &a.z, &zero);
+        let b_proj = Self {
+            x: bx.clone(),
+            y: by.clone(),
+            z: one,
+        };
+        let sum = Self::select(circuit, &b_proj, &Self { x, y, z }, a_infinity);
+        (sum, a_infinity)
+    }
+
+    /// Mixed Jacobian + affine addition for `a = (X1, Y1, Z1)` and finite
+    /// affine `b = (bx, by, 1)`. The first operand may be the identity.
+    /// Finite operands must be distinct and nonopposite.
+    pub fn add_mixed_montgomery(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        bx: &Fq,
+        by: &Fq,
+    ) -> Self {
+        Self::add_mixed_montgomery_inner(circuit, a, bx, by).0
+    }
+
+    /// Mixed Jacobian + affine addition with an exception flag. Discard the
+    /// sum when the flag is set, i.e. `a` is finite and equal or opposite to `b`.
+    pub fn add_mixed_montgomery_flagged(
+        circuit: &mut impl CircuitContext,
+        a: &Self,
+        bx: &Fq,
+        by: &Fq,
+    ) -> (Self, WireId) {
+        let (sum, a_infinity) = Self::add_mixed_montgomery_inner(circuit, a, bx, by);
+        let zero = Fq::montgomery_constant(0u8.into());
+        // For finite `a`, Z3 = 2·Z1·H vanishes exactly when H = U2 − X1 = 0.
+        let z_zero = Fq::equal(circuit, &sum.z, &zero);
+        let exception = circuit.issue_wire();
+        circuit.add_gate(Gate::nimp(z_zero, a_infinity, exception));
+        (sum, exception)
+    }
+
     /// Normalize to (X/Z², Y/Z³, 1) and return the original Z ≠ 0 flag.
     /// For Z = 0, preserve the input and clear the flag. Callers requiring
     /// a finite point must check the flag separately from the curve equation.
@@ -225,8 +297,8 @@ impl G1Projective {
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::{Fq as NativeFq, Fr as NativeFr};
-    use ark_ec::{CurveGroup, PrimeGroup};
+    use ark_bls12_381::{Fq as NativeFq, Fr as NativeFr, g1};
+    use ark_ec::{CurveGroup, PrimeGroup, short_weierstrass::SWCurveConfig};
     use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField};
 
     use super::*;
@@ -370,6 +442,40 @@ mod tests {
             assert_coordinates(complete, a + b);
             if !exceptional {
                 assert_coordinates(ordinary, a + b);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_addition_matches_arkworks_and_flags_exceptions() {
+        let p = rescaled();
+        let p_aff: NativeG1 = p.into_affine().into();
+        let q_aff: NativeG1 = NativeG1::generator().double().double().into_affine().into();
+        let infinity = NativeG1::new_unchecked(4u8.into(), 8u8.into(), NativeFq::ZERO);
+        for (a, b, exceptional) in [
+            (p, q_aff, false),
+            (infinity, q_aff, false),
+            (NativeG1::ZERO, q_aff, false),
+            (p, p_aff, true),
+            (p, -p_aff, true),
+        ] {
+            let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+                addition_inputs(a, b),
+                32768,
+                |ctx, wires| {
+                    let lhs = G1Projective::from_wires(&wires[..1143]).unwrap();
+                    let rhs = G1Projective::from_wires(&wires[1143..]).unwrap();
+                    let (sum, flag) =
+                        G1Projective::add_mixed_montgomery_flagged(ctx, &lhs, &rhs.x, &rhs.y);
+                    let mut output = sum.to_wires_vec();
+                    output.push(flag);
+                    output
+                },
+            );
+            let (flag, bits) = result.output_value.split_last().unwrap();
+            assert_eq!(*flag, exceptional);
+            if !exceptional {
+                assert_coordinates(bits, a + b);
             }
         }
     }
