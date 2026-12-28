@@ -8,6 +8,7 @@ pub fn generate_bn_wrapper(
     sig: &ComponentSignature,
     original_fn: &ItemFn,
     arity_expr: &Expr,
+    discriminator_expr: Option<&Expr>,
 ) -> Result<TokenStream> {
     let fn_name = &original_fn.sig.ident;
     let fn_vis = &original_fn.vis;
@@ -137,9 +138,24 @@ pub fn generate_bn_wrapper(
     // The arity expression evaluates to a usize arity
     let arity_value = arity_expr;
 
-    // Generate key generation code based on whether there are ignored parameters
-    let key_generation = if sig.ignored_params.is_empty() {
-        // No ignored params: just use the component name
+    // Collect any const generic parameter identifiers so they are always hashed into ComponentKey.
+    let const_generic_idents: Vec<Ident> = original_fn
+        .sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Const(c) => Some(c.ident.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Generate key generation code based on ignored parameters, const generics, and discriminator.
+    let key_generation = if sig.ignored_params.is_empty()
+        && const_generic_idents.is_empty()
+        && discriminator_expr.is_none()
+    {
+        // No extra discriminators: just use the component name
         quote! {
             crate::circuit::generate_component_key(
                 concat!(module_path!(), "::", #fn_name_str),
@@ -156,6 +172,17 @@ pub fn generate_bn_wrapper(
             .filter_map(|param| extract_param_name(param).ok())
             .collect();
 
+        let disc_push = if let Some(disc) = discriminator_expr {
+            quote! {
+                __params.push((
+                    "discriminator",
+                    (#disc).to_key_bytes()
+                ));
+            }
+        } else {
+            quote! {}
+        };
+
         // Generate code to collect parameter bytes using OffCircuitParam trait
         quote! {
             {
@@ -163,6 +190,13 @@ pub fn generate_bn_wrapper(
 
                 // Collect parameter bytes
                 let mut __params = Vec::new();
+                #disc_push
+                #(
+                    __params.push((
+                        concat!("const::", stringify!(#const_generic_idents)),
+                        (#const_generic_idents).to_key_bytes()
+                    ));
+                )*
                 #(
                     __params.push((
                         stringify!(#ignored_param_names),

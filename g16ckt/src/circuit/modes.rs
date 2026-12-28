@@ -1,6 +1,10 @@
 use std::{fmt, num::NonZero};
 
-use crate::{Gate, WireId, storage::Credits};
+use crate::{
+    Gate, GateCount, WireId,
+    circuit::{ComponentKey, StreamingMode, WiresObject},
+    storage::Credits,
+};
 
 mod execute_mode;
 pub use execute_mode::{ExecuteMode, OptionalBoolean};
@@ -37,6 +41,36 @@ pub trait CircuitMode: Sized + fmt::Debug {
 
     fn finalize_ciphertext_accumulator(self) -> Self::CiphertextAcc {
         Self::CiphertextAcc::default()
+    }
+
+    /// Returns `true` if an isolated gadget-capture pass hit a configured bound and
+    /// wants `StreamingMode` to unwind child traversals immediately without executing gates.
+    #[inline]
+    fn is_capture_aborted(&self) -> bool {
+        false
+    }
+
+    /// Optional hook allowing a streaming mode to intercept a named child component
+    /// (for example, to emit a `GDGT` gadget call instead of re-executing `build`).
+    ///
+    /// Returns `Some((output_wires, gate_count_delta))` when handled directly, or `None` to
+    /// execute the component inline as usual.
+    #[inline]
+    fn try_intercept_child<I, O, F>(
+        &mut self,
+        _key: ComponentKey,
+        _inputs: &I,
+        _input_wires: &[WireId],
+        _pre_alloc_output_credits: &[Credits],
+        _arity: usize,
+        _build: &F,
+    ) -> Option<(Vec<WireId>, GateCount)>
+    where
+        I: WiresObject,
+        O: WiresObject,
+        F: Fn(&mut StreamingMode<Self>, &I) -> O,
+    {
+        None
     }
 }
 

@@ -9,7 +9,7 @@ use g16ckt::{
 };
 use tracing::info;
 
-use crate::modes::fanout_ctr::FanoutCounter;
+use g16gen::modes::fanout_ctr::FanoutCounter;
 
 /// Run the credits pass to compute wire credits
 pub fn run_credits_pass<const N: usize>(

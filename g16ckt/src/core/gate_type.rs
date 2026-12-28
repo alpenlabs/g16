@@ -127,6 +127,12 @@ impl GateCount {
         self.0[gt as usize] += 1;
     }
 
+    pub fn add_assign(&mut self, other: &Self) {
+        for (dst, src) in self.0.iter_mut().zip(other.0.iter()) {
+            *dst += *src;
+        }
+    }
+
     pub fn total_gate_count(&self) -> u64 {
         let mut sum = 0u64;
         for x in self.0 {

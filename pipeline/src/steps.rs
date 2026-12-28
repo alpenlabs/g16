@@ -57,7 +57,9 @@ pub async fn prealloc_v5c(v5a: &Path, v5c: &Path) -> Result<()> {
         .to_str()
         .context("v5c path is not valid UTF-8")?
         .to_string();
-    ckt_lvl::prealloc::prealloc(&v5a_s, &v5c_s).await;
+    ckt_lvl::prealloc::try_prealloc(&v5a_s, &v5c_s)
+        .await
+        .with_context(|| format!("ckt-lvl prealloc failed ({v5a_s} -> {v5c_s})"))?;
     Ok(())
 }
 

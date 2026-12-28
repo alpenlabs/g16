@@ -6,7 +6,11 @@ mod math;
 pub mod storage;
 
 // Re-export the procedural macro
-pub use core::{gate::Gate, gate_type::GateType, wire::WireId};
+pub use core::{
+    gate::Gate,
+    gate_type::{GateCount, GateType},
+    wire::WireId,
+};
 
 pub use circuit::CircuitContext;
 pub use circuit_component_macro::component;
