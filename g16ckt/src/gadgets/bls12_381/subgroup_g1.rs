@@ -5,6 +5,30 @@ use ark_ff::BitIteratorBE;
 use super::{Fq, G1Projective};
 use crate::{CircuitContext, Gate, WireId, circuit::FALSE_WIRE, component};
 
+// Multiply an affine point (Z = 1) by |x| using mixed additions.
+fn mul_by_abs_x_affine(
+    circuit: &mut impl CircuitContext,
+    p: &G1Projective,
+    mut exception: WireId,
+) -> (G1Projective, WireId) {
+    let mut acc = G1Projective {
+        x: p.x.clone(),
+        y: p.y.clone(),
+        z: Fq::montgomery_constant(1u8.into()),
+    };
+    for bit in BitIteratorBE::without_leading_zeros(Config::X).skip(1) {
+        acc = G1Projective::double_montgomery(circuit, &acc);
+        if bit {
+            let (sum, bad) = G1Projective::add_mixed_montgomery_flagged(circuit, &acc, &p.x, &p.y);
+            let next = circuit.issue_wire();
+            circuit.add_gate(Gate::or(exception, bad, next));
+            exception = next;
+            acc = sum;
+        }
+    }
+    (acc, exception)
+}
+
 // Start at the leading one of |x|. Carry any exceptional addition across
 // both multiplications, even if a later addition produces a finite point.
 fn mul_by_abs_x(
@@ -52,7 +76,7 @@ impl G1Projective {
         circuit: &mut impl CircuitContext,
         p: &Self,
     ) -> WireId {
-        let (u, first_exception) = mul_by_abs_x(circuit, p, FALSE_WIRE);
+        let (u, first_exception) = mul_by_abs_x_affine(circuit, p, FALSE_WIRE);
         let (t, exception) = mul_by_abs_x(circuit, &u, first_exception);
         let fixed = matches_affine(circuit, &u, &p.x, &p.y);
 

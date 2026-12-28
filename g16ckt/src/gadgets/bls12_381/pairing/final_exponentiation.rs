@@ -5,9 +5,13 @@ use ark_ec::bls12::Bls12Config;
 use ark_ff::BitIteratorBE;
 
 use crate::{
-    CircuitContext, WireId, component,
-    gadgets::bls12_381::{Fq, Fq12},
+    CircuitContext, WireId,
+    gadgets::bls12_381::{Fq, Fq12, fq12::CompressedFq12},
 };
+
+/// Toggle right-to-left Karabina compressed cyclotomic squaring (true) vs
+/// left-to-right Granger-Scott squaring (false) in `exp_by_x`.
+pub(crate) const USE_KARABINA_EXP_BY_X: bool = true;
 
 // Raise a nonzero f to (p^6 − 1)(p² + 1), entering the cyclotomic subgroup.
 fn easy_part(circuit: &mut impl CircuitContext, f: &Fq12) -> (Fq12, WireId) {
@@ -25,9 +29,8 @@ fn easy_part(circuit: &mut impl CircuitContext, f: &Fq12) -> (Fq12, WireId) {
     (r, valid)
 }
 
-// Binary exponentiation by the signed BLS parameter on cyclotomic inputs.
-#[component]
-fn exp_by_x(circuit: &mut impl CircuitContext, f: &Fq12) -> Fq12 {
+// Left-to-right Granger-Scott binary exponentiation by the signed BLS parameter.
+fn exp_by_x_granger_scott(circuit: &mut impl CircuitContext, f: &Fq12) -> Fq12 {
     let mut acc = f.clone();
     for bit in BitIteratorBE::without_leading_zeros(Config::X).skip(1) {
         acc = Fq12::cyclotomic_square_montgomery(circuit, &acc);
@@ -39,6 +42,61 @@ fn exp_by_x(circuit: &mut impl CircuitContext, f: &Fq12) -> Fq12 {
         acc = Fq12::conjugate(circuit, &acc);
     }
     acc
+}
+
+// Right-to-left Karabina exponentiation for |x| = 2^16 + 2^48 + 2^57 + 2^60 + 2^62 + 2^63.
+// Keeps 57 squarings across runs [16, 32, 9] compressed, batch-decompresses the three
+// checkpoints [c16, c48, c57] with one Fq inverse, finishes [57 -> 60 -> 62 -> 63] via
+// 6 Granger-Scott squarings, and multiplies in a depth-3 tree.
+fn exp_by_x_karabina(circuit: &mut impl CircuitContext, f: &Fq12) -> Fq12 {
+    const EXPECTED_X: u64 = (1 << 16) | (1 << 48) | (1 << 57) | (1 << 60) | (1 << 62) | (1 << 63);
+    const _: () = assert!(Config::X.len() == 1 && Config::X[0] == EXPECTED_X);
+
+    let mut c = f.compress_karabina();
+    for _ in 0..16 {
+        c = CompressedFq12::square_montgomery(circuit, &c);
+    }
+    let c16 = c.clone();
+    for _ in 0..32 {
+        c = CompressedFq12::square_montgomery(circuit, &c);
+    }
+    let c48 = c.clone();
+    for _ in 0..9 {
+        c = CompressedFq12::square_montgomery(circuit, &c);
+    }
+    let c57 = c;
+
+    let [f16, f48, f57] = Fq12::batch_decompress_karabina_montgomery(circuit, &[c16, c48, c57]);
+
+    let mut f60 = f57.clone();
+    for _ in 0..3 {
+        f60 = Fq12::cyclotomic_square_montgomery(circuit, &f60);
+    }
+    let mut f62 = f60.clone();
+    for _ in 0..2 {
+        f62 = Fq12::cyclotomic_square_montgomery(circuit, &f62);
+    }
+    let f63 = Fq12::cyclotomic_square_montgomery(circuit, &f62);
+
+    let p0 = Fq12::mul_montgomery(circuit, &f16, &f48);
+    let p1 = Fq12::mul_montgomery(circuit, &f57, &f60);
+    let p2 = Fq12::mul_montgomery(circuit, &f62, &f63);
+    let p01 = Fq12::mul_montgomery(circuit, &p0, &p1);
+    let mut acc = Fq12::mul_montgomery(circuit, &p01, &p2);
+
+    if Config::X_IS_NEGATIVE {
+        acc = Fq12::conjugate(circuit, &acc);
+    }
+    acc
+}
+
+// Binary exponentiation by the signed BLS parameter on cyclotomic inputs.
+fn exp_by_x(circuit: &mut impl CircuitContext, f: &Fq12) -> Fq12 {
+    if USE_KARABINA_EXP_BY_X {
+        exp_by_x_karabina(circuit, f)
+    } else {
+        exp_by_x_granger_scott(circuit, f)
+    }
 }
 
 /// Return the final pairing value and the Miller product's nonzero flag.
@@ -133,5 +191,32 @@ mod tests {
         let (r, power) = values.split_at(Fq12::N_BITS);
         assert_eq!(Fq12::from_bits(r), Some(Fq12::as_montgomery(easy)));
         assert_eq!(Fq12::from_bits(power), Some(Fq12::as_montgomery(signed)));
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run Karabina exp_by_x with --release")]
+    fn karabina_and_granger_scott_exp_by_x_match_on_one_and_random() {
+        let f = NativeFq12::rand(&mut ChaCha20Rng::seed_from_u64(381));
+        let p = BigUint::from(NativeFq::MODULUS);
+        let exponent = (p.pow(6) - 1u8) * (p.pow(2) + 1u8);
+        let easy = f.pow(exponent.to_u64_digits());
+
+        for g in [NativeFq12::ONE, easy] {
+            let expected = g.pow(Config::X).inverse().unwrap();
+            let result = CircuitBuilder::streaming_execute::<_, _, Vec<bool>>(
+                Fq12::to_bits(Fq12::as_montgomery(g)),
+                131072,
+                |ctx, wires| {
+                    let input = Fq12::from_wires(wires).unwrap();
+                    let k = exp_by_x_karabina(ctx, &input);
+                    let gs = exp_by_x_granger_scott(ctx, &input);
+                    [k, gs].iter().flat_map(Fq12::to_wires_vec).collect()
+                },
+            );
+            let (k_bits, gs_bits) = result.output_value.split_at(Fq12::N_BITS);
+            let expected_mont = Some(Fq12::as_montgomery(expected));
+            assert_eq!(Fq12::from_bits(k_bits), expected_mont);
+            assert_eq!(Fq12::from_bits(gs_bits), expected_mont);
+        }
     }
 }

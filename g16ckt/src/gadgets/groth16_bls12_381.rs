@@ -162,16 +162,26 @@ impl Groth16VerifyInputWires {
         }
     }
 
-    fn checked_proof(&self, circuit: &mut impl CircuitContext) -> (Self, WireId) {
-        let (proof, mut valid) = self.validate_and_normalize(circuit);
+    // Enforce G1 subgroup membership on A and C for finite affine on-curve
+    // proof points already guarded by `or_generators`. G2 subgroup membership
+    // for B is checked inside `pairing_matches`.
+    fn check_g1_subgroups(
+        self,
+        circuit: &mut impl CircuitContext,
+        mut valid: WireId,
+    ) -> (Self, WireId) {
         for member in [
-            G1Projective::is_in_correct_subgroup_assuming_on_curve(circuit, &proof.a),
-            G2Projective::is_in_correct_subgroup_assuming_on_curve(circuit, &proof.b),
-            G1Projective::is_in_correct_subgroup_assuming_on_curve(circuit, &proof.c),
+            G1Projective::is_in_correct_subgroup_assuming_on_curve(circuit, &self.a),
+            G1Projective::is_in_correct_subgroup_assuming_on_curve(circuit, &self.c),
         ] {
             valid = and(circuit, valid, member);
         }
-        (proof.or_generators(circuit, valid), valid)
+        (self.or_generators(circuit, valid), valid)
+    }
+
+    fn checked_proof(&self, circuit: &mut impl CircuitContext) -> (Self, WireId) {
+        let (proof, valid) = self.validate_and_normalize(circuit);
+        proof.check_g1_subgroups(circuit, valid)
     }
 }
 
@@ -243,7 +253,8 @@ impl PreparedInput {
     }
 }
 
-// Follow ark_groth16::Groth16::verify_proof_with_prepared_inputs. The
+// Follow ark_groth16::Groth16::verify_proof_with_prepared_inputs and enforce
+// G2 subgroup membership for B directly on the Miller-loop accumulator. The
 // constant target and all twelve output coefficients use the circuit radix.
 #[component(offcircuit_args = "vk")]
 fn pairing_matches(
@@ -256,7 +267,9 @@ fn pairing_matches(
 ) -> WireId {
     let gamma = pairing::ell_coeffs(-vk.gamma_g2).expect("finite gamma");
     let delta = pairing::ell_coeffs(-vk.delta_g2).expect("finite delta");
-    let raw = pairing::multi_miller_loop_montgomery(circuit, a, b, prepared, &gamma, c, &delta);
+    let (raw, b_in_subgroup) = pairing::multi_miller_loop_with_subgroup_check_montgomery(
+        circuit, a, b, prepared, &gamma, c, &delta,
+    );
     let (result, nonzero) = pairing::final_exponentiation_montgomery(circuit, &raw);
     let target = Bls12_381::pairing(vk.alpha_g1, vk.beta_g2).0;
     let expected = Fq12::to_bits(Fq12::as_montgomery(target));
@@ -265,11 +278,26 @@ fn pairing_matches(
         &BigIntWires::from_bits(result.to_wires_vec()),
         &BigIntWires::from_bits(expected.map(constant)),
     );
-    and(circuit, nonzero, equal)
+    let pairing_ok = and(circuit, nonzero, equal);
+    and(circuit, b_in_subgroup, pairing_ok)
+}
+
+fn verify_checked_proof(
+    circuit: &mut impl CircuitContext,
+    proof: &Groth16VerifyInputWires,
+    valid: WireId,
+    vk: &VerifyingKey<Bls12_381>,
+) -> WireId {
+    let prepared = PreparedInput::new(circuit, &proof.public, vk);
+    let matches = pairing_matches(circuit, &proof.a, &proof.b, &prepared.point, &proof.c, vk);
+    prepared.accept(circuit, valid, matches)
 }
 
 fn check_key(vk: &VerifyingKey<Bls12_381>, public_len: usize) -> Result<(), SynthesisError> {
-    if vk.gamma_abc_g1.len() != public_len + 1 || vk.gamma_g2.infinity || vk.delta_g2.infinity {
+    if vk.gamma_abc_g1.len() != public_len + 1
+        || pairing::ell_coeffs(-vk.gamma_g2).is_none()
+        || pairing::ell_coeffs(-vk.delta_g2).is_none()
+    {
         return Err(SynthesisError::MalformedVerifyingKey);
     }
     Ok(())
@@ -288,9 +316,7 @@ pub fn groth16_verify(
 ) -> Result<WireId, SynthesisError> {
     check_key(vk, input.public.len())?;
     let (proof, valid) = input.checked_proof(circuit);
-    let prepared = PreparedInput::new(circuit, &proof.public, vk);
-    let matches = pairing_matches(circuit, &proof.a, &proof.b, &prepared.point, &proof.c, vk);
-    Ok(prepared.accept(circuit, valid, matches))
+    Ok(verify_checked_proof(circuit, &proof, valid, vk))
 }
 
 fn digest_wire(ctx: &mut impl CircuitContext, message: &[WireId; 288]) -> Fr {
@@ -325,19 +351,19 @@ pub fn groth16_verify_compressed_over_raw_public_input(
     let a = G1Projective::deserialize_checked(ctx, *a, encoding);
     let b = G2Projective::deserialize_checked(ctx, *b, encoding);
     let c = G1Projective::deserialize_checked(ctx, c.try_into().unwrap(), encoding);
-    let typed = Groth16VerifyInputWires {
+    // `deserialize_checked` already verifies canonical coordinates, curve
+    // equations and Z = 1, and `digest_wire` masks the scalar below `r`.
+    let ab_valid = and(ctx, a.is_valid, b.is_valid);
+    let decoded_valid = and(ctx, ab_valid, c.is_valid);
+    let decoded = Groth16VerifyInputWires {
         public: vec![scalar],
         a: a.point,
         b: b.point,
         c: c.point,
-    };
-    // Check the encoding flags independently of the typed verifier's
-    // subgroup, prepared-input finiteness and pairing checks.
-    let mut valid = groth16_verify(ctx, &typed, vk)?;
-    for flag in [a.is_valid, b.is_valid, c.is_valid] {
-        valid = and(ctx, valid, flag);
     }
-    Ok(valid)
+    .or_generators(ctx, decoded_valid);
+    let (proof, valid) = decoded.check_g1_subgroups(ctx, decoded_valid);
+    Ok(verify_checked_proof(ctx, &proof, valid, vk))
 }
 
 #[cfg(test)]
@@ -661,6 +687,8 @@ mod tests {
         assert!(g1.into_affine().is_on_curve() && g2.into_affine().is_on_curve());
         let mut vk = test_key();
         vk.gamma_abc_g1.truncate(1);
+        let gamma = pairing::ell_coeffs(-vk.gamma_g2).unwrap();
+        let delta = pairing::ell_coeffs(-vk.delta_g2).unwrap();
         for case in 0..4 {
             let mut input = sample();
             input.public.clear();
@@ -676,16 +704,57 @@ mod tests {
                 input,
                 131072,
                 |ctx, wires| {
-                    let (_, valid) = wires.checked_proof(ctx);
+                    let (proof, valid) = wires.checked_proof(ctx);
                     let prepared = PreparedInput::new(ctx, &[], &vk);
+                    let b_ok = if case == 1 {
+                        pairing::multi_miller_loop_with_subgroup_check_montgomery(
+                            ctx,
+                            &proof.a,
+                            &proof.b,
+                            &prepared.point,
+                            &gamma,
+                            &proof.c,
+                            &delta,
+                        )
+                        .1
+                    } else {
+                        TRUE_WIRE
+                    };
+                    let overall = and(ctx, valid, b_ok);
                     vec![
-                        valid,
+                        overall,
                         prepared.is_invertible_msm,
-                        prepared.accept(ctx, valid, TRUE_WIRE),
+                        prepared.accept(ctx, valid, b_ok),
                     ]
                 },
             );
             assert_eq!(result.output_value, [false, true, false]);
         }
+    }
+
+    #[test]
+    fn check_key_rejects_finite_g2_key_with_zero_c0_line() {
+        let mut vk = test_key();
+        // A finite point with y = 0 yields a vertical tangent line (c0 = 0) on the first
+        // doubling step; check_key must reject it before emitting any gates.
+        let degenerate = ark_bls12_381::G2Affine::new_unchecked(
+            ark_bls12_381::Fq2::ONE,
+            ark_bls12_381::Fq2::ZERO,
+        );
+        assert!(!degenerate.infinity);
+        assert!(pairing::ell_coeffs(-degenerate).is_none());
+
+        vk.gamma_g2 = degenerate;
+        assert!(matches!(
+            check_key(&vk, vk.gamma_abc_g1.len() - 1),
+            Err(SynthesisError::MalformedVerifyingKey)
+        ));
+
+        let mut vk_delta = test_key();
+        vk_delta.delta_g2 = degenerate;
+        assert!(matches!(
+            check_key(&vk_delta, vk_delta.gamma_abc_g1.len() - 1),
+            Err(SynthesisError::MalformedVerifyingKey)
+        ));
     }
 }

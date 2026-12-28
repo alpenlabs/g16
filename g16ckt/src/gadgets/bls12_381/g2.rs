@@ -1,5 +1,3 @@
-use ark_bls12_381::g2;
-use ark_ec::short_weierstrass::SWCurveConfig;
 use ark_ff::{AdditiveGroup, Field};
 
 use super::Fq2;
@@ -94,8 +92,9 @@ impl G2Projective {
         let z2 = Fq2::square_montgomery(circuit, &p.z);
         let z4 = Fq2::square_montgomery(circuit, &z2);
         let z6 = Fq2::mul_montgomery(circuit, &z2, &z4);
-        let b = Fq2::as_montgomery(g2::Config::COEFF_B);
-        let bz6 = Fq2::mul_by_constant_montgomery(circuit, &z6, &b);
+        let xi_z6 = Fq2::mul_by_nonresidue(circuit, &z6);
+        let two_xi_z6 = Fq2::double(circuit, &xi_z6);
+        let bz6 = Fq2::double(circuit, &two_xi_z6);
         let rhs = Fq2::add(circuit, &x3, &bz6);
         Fq2::equal(circuit, &y2, &rhs)
     }
@@ -199,8 +198,8 @@ impl G2Projective {
 
 #[cfg(test)]
 mod tests {
-    use ark_bls12_381::Fq as NativeFq;
-    use ark_ec::{CurveGroup, PrimeGroup};
+    use ark_bls12_381::{Fq as NativeFq, g2};
+    use ark_ec::{CurveGroup, PrimeGroup, short_weierstrass::SWCurveConfig};
     use ark_ff::{BigInteger, PrimeField};
 
     use super::*;

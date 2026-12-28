@@ -26,7 +26,7 @@ fn double_fq<M: CircuitMode<WireValue = bool>>(mode: M) -> (M, Vec<WireId>) {
     let StreamingMode::ExecutionPass(ctx) = ctx else {
         unreachable!()
     };
-    assert_eq!(ctx.gate_count.total_gate_count(), 1_906);
+    assert_eq!(ctx.gate_count.total_gate_count(), 2_226);
     (ctx.mode, out.to_wires_vec())
 }
 
@@ -35,7 +35,7 @@ async fn bls_doubling_gate_trace() {
     let measured = crate::measure::run("bls12-381-fq-double", true, false).unwrap();
     let (mut counter, outputs) = double_fq(FanoutCounter::new(FQ_BITS));
     let credits = counter.finish();
-    assert_eq!(credits.len(), 4_647);
+    assert_eq!(credits.len(), 2_609);
     assert_eq!(measured["max_fanout"], *credits.iter().max().unwrap());
     let mut wires = vec![false; credits.len()];
 
@@ -88,14 +88,14 @@ async fn bls_doubling_gate_trace() {
 
     assert_eq!(translated, outputs);
     assert_eq!(actual, FqWire::to_bits(x + x));
-    assert_eq!((header.and_gates, header.xor_gates), (1_524, 2_740));
+    assert_eq!((header.and_gates, header.xor_gates), (761, 1_465));
     // The 36-bit v5a checksum pins the ordered gates, wire IDs, credits and output order.
     assert_eq!(
         header.checksum,
         [
-            0x82, 0x3e, 0x2f, 0xf9, 0xe2, 0x69, 0xb2, 0x20, 0xbc, 0xa7, 0xb5, 0x5e, 0x40, 0x80,
-            0x9f, 0xd0, 0xda, 0xe4, 0x2e, 0xa2, 0x6e, 0xcf, 0x78, 0x5c, 0x5a, 0x89, 0x99, 0x3d,
-            0x05, 0xad, 0x18, 0x06
+            0x85, 0x3f, 0xff, 0x77, 0x14, 0x2b, 0x29, 0x2f, 0x72, 0x34, 0x4a, 0xf8, 0x10, 0x99,
+            0xbc, 0x4f, 0x6a, 0x3e, 0x53, 0x53, 0xba, 0xc7, 0x3b, 0x39, 0x87, 0x54, 0x12, 0xe2,
+            0xd3, 0x37, 0x05, 0x06
         ]
     );
 }

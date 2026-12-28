@@ -7,10 +7,7 @@ use crate::{
     CircuitContext, Gate, WireId,
     circuit::{FromWires, WiresArity, WiresObject},
     component,
-    gadgets::{
-        basic,
-        bigint::{self, BigIntWires},
-    },
+    gadgets::bigint::{self, BigIntWires},
 };
 
 /// Point encoding used by ark-bls12-381 0.5.
@@ -177,15 +174,10 @@ fn decode_g2(circuit: &mut impl CircuitContext, bits: &[WireId; 768]) -> Decompr
     let b = Fq2::as_montgomery(g2::Config::COEFF_B);
     let rhs = Fq2::add_constant(circuit, &cube, &b);
 
-    // Each path verifies its candidate by squaring. Select its flag with the same wire.
-    let zero = Fq::montgomery_constant(NativeFq::ZERO);
-    let real_rhs = Fq::equal(circuit, &rhs.0[1], &zero);
-    let (real, real_ok) = Fq2::sqrt_c1_zero_montgomery(circuit, &rhs);
-    let (general, general_ok) = Fq2::sqrt_general_montgomery(circuit, &rhs);
-    let root = Fq2::select(circuit, &real, &general, real_rhs);
-    let has_root = basic::selector(circuit, real_ok, general_ok, real_rhs);
+    let (root, has_root) = Fq2::sqrt_montgomery(circuit, &rhs);
 
     // ark_ff orders Fq2 by c1 first, falling back to c0 on a tie.
+    let zero = Fq::montgomery_constant(NativeFq::ZERO);
     let [c0, c1] = &root.0;
     let real_root = Fq::equal(circuit, c1, &zero);
     let coefficient = Fq::select(circuit, c0, c1, real_root);
